@@ -585,6 +585,7 @@ class GDTError(Exception):
     Lỗi gọi GDT, kèm loại (kind) để hộp chờ quyết định chờ bao lâu:
         network | server | rate_limit  → tạm thời, thử lại lượt sau
         not_ready                      → GDT 500 "XML chưa có", thường có sau vài ngày
+        no_record                      → GDT 500 "Không tồn tại hồ sơ gốc của hóa đơn." — không bao giờ có XML
         auth                           → token hỏng, đăng nhập lại
         bad_content | other            → không phải lỗi tạm thời
     """
@@ -622,6 +623,12 @@ def _error_message(r) -> str:
     return text[:300] if text and not text.startswith("<") else ""
 
 
+def _no_record(msg: str) -> bool:
+    """GDT 500 "Không tồn tại hồ sơ gốc của hóa đơn." (so không phân biệt hoa/thường, chuẩn hoá Unicode)."""
+    import unicodedata
+    return "không tồn tại hồ sơ gốc" in unicodedata.normalize("NFC", msg or "").lower()
+
+
 def _download_zip(token: str, nbmst: str, khhdon: str,
                   shdon: int, khmshdon: int, use_sco: bool = False) -> bytes:
     params = {"nbmst": nbmst, "khhdon": khhdon, "shdon": shdon, "khmshdon": khmshdon}
@@ -639,7 +646,9 @@ def _download_zip(token: str, nbmst: str, khhdon: str,
         raise GDTError("429 – Quá nhiều request, cần chờ", kind="rate_limit")
     if r.status_code == 500:
         msg = _error_message(r)
-        raise GDTError("XML không có sẵn trên GDT (500)" + (f": {msg}" if msg else ""), kind="not_ready")
+        text = "XML không có sẵn trên GDT (500)" + (f": {msg}" if msg else "")
+        # Thuế khẳng định không có hồ sơ gốc → không bao giờ có XML, thử lại vô ích
+        raise GDTError(text, kind="no_record" if _no_record(msg) else "not_ready")
     if r.status_code in (502, 503, 504):
         raise GDTError(f"GDT quá tải ({r.status_code})", kind="server")
     if not r.ok:

@@ -27,6 +27,7 @@ RETRY_POLICY = {
     "rate_limit":  (timedelta(hours=1), 15),
     "auth":        (timedelta(minutes=30), 15),  # GDT vẫn từ chối sau khi đăng nhập lại
     "not_ready":   (timedelta(days=1), 10),     # GDT 500 "XML chưa có" — thường có sau vài ngày
+    "no_record":   (None, 1),                    # GDT 500 "Không tồn tại hồ sơ gốc" → dừng ngay, dựng PDF Thuế từ chi tiết
     "captcha":     (timedelta(minutes=30), 15),  # PDF: model đọc sai captcha site tra cứu
     "no_pdf":      (timedelta(days=1), 7),       # PDF: site tra cứu chưa có HĐ
     "bad_content": (timedelta(hours=6), 3),      # trả về không phải ZIP/PDF, đôi khi tạm thời

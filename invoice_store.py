@@ -426,6 +426,10 @@ class InvoiceStore:
             self.replace_details(cur, invoice_id, items, "gdt_detail")
         return True
 
+    # Task XML (alias t) đã hết cách lấy XML từ Thuế → được dùng chi tiết GDT làm cách cuối cùng
+    XML_EXHAUSTED_SQL = ("((t.status = 'no_source' AND t.error_kind = 'summary_only')"
+                         " OR (t.status = 'dead' AND t.error_kind IN ('not_ready', 'no_record')))")
+
     def set_detail_pdf(self, invoice_id: int, pdf_path: str) -> None:
         """PDF "bản của Thuế" dựng từ chi tiết GDT cho HĐ không có XML (gdt_detail_view)."""
         with self._tx() as cur:
@@ -459,12 +463,18 @@ class InvoiceStore:
 
     def detail_pdf_candidates(self, company_mst: str | None = None, limit: int | None = None,
                               redo: bool = False) -> list[dict]:
-        """HĐ không có XML, đã xem chi tiết GDT (`_gdt_detail_at`), chưa có PDF dựng từ chi tiết."""
-        sql = """
+        """
+        HĐ không có XML, đã xem chi tiết GDT (`_gdt_detail_at`), chưa có PDF dựng từ chi tiết — chỉ khi đã hết
+        cách lấy XML từ Thuế (cách cuối cùng): task XML `summary_only` (bảng tổng hợp) hoặc `dead` vì 500
+        (`not_ready` hết lượt / `no_record` không tồn tại hồ sơ gốc). HĐ còn đang chờ tải lại XML thì không.
+        """
+        sql = f"""
             SELECT i.id, i.company_mst, i.nbmst, i.khmshdon, i.khhdon, i.shdon, i.ngay_lap
               FROM invoices i
-             WHERE COALESCE(i.list_raw, '{}'::jsonb) ? '_gdt_detail_at'
+             WHERE COALESCE(i.list_raw, '{{}}'::jsonb) ? '_gdt_detail_at'
                AND NOT EXISTS (SELECT 1 FROM invoice_xml x WHERE x.invoice_id = i.id)
+               AND EXISTS (SELECT 1 FROM tasks t WHERE t.invoice_id = i.id AND t.task_type = 'xml'
+                            AND {self.XML_EXHAUSTED_SQL})
                AND (%s OR i.gdt_pdf_path IS NULL)
         """
         params: list = [redo]
@@ -482,21 +492,20 @@ class InvoiceStore:
     def gdt_detail_candidates(self, company_mst: str | None = None, limit: int | None = None,
                               redo: bool = False) -> list[dict]:
         """
-        HĐ Thuế không có XML chưa xem chi tiết GDT (`list_raw._gdt_detail_at`): task XML `summary_only`
-        (bảng tổng hợp) hoặc export-xml trả 500 (`not_ready`, kể cả đã `dead` — vd "Không tồn tại hồ sơ gốc").
-        Trừ HĐ máy tính tiền (sco-query cần captcha, chưa làm).
+        HĐ Thuế không có XML chưa xem chi tiết GDT (`list_raw._gdt_detail_at`), đã hết cách lấy XML: task XML
+        `summary_only` (bảng tổng hợp) hoặc `dead` vì 500 (`not_ready` hết lượt, `no_record` không tồn tại hồ sơ
+        gốc). HĐ còn đang chờ tải lại XML thì chưa. Trừ HĐ máy tính tiền (sco-query cần captcha, chưa làm).
         """
-        sql = """
+        sql = f"""
             SELECT i.*, t.id AS task_id, t.attempts, t.status AS task_status, t.error_kind AS task_error_kind
               FROM tasks t
               JOIN invoices i ON i.id = t.invoice_id
               JOIN companies c ON c.company_mst = i.company_mst AND c.active
              WHERE t.task_type='xml'
-               AND ((t.status='no_source' AND t.error_kind='summary_only')
-                    OR (t.status IN ('pending', 'dead') AND t.error_kind='not_ready'))
+               AND {self.XML_EXHAUSTED_SQL}
                AND i.sub_type NOT LIKE '%%-mtt'
                AND NOT EXISTS (SELECT 1 FROM invoice_xml x WHERE x.invoice_id = i.id)
-               AND (%s OR NOT (COALESCE(i.list_raw, '{}'::jsonb) ? '_gdt_detail_at'))
+               AND (%s OR NOT (COALESCE(i.list_raw, '{{}}'::jsonb) ? '_gdt_detail_at'))
         """
         params: list = [redo]
         if company_mst:

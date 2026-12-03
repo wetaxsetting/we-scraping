@@ -146,9 +146,10 @@ class _Tokens:
 
 
 class _Store:
-    def __init__(self, save_result=True):
+    def __init__(self, save_result=True, fail_status="pending"):
         self.saved, self.no_source, self.failed = [], [], []
-        self.save_result = save_result
+        self.save_result, self.fail_status = save_result, fail_status
+        self.detail_pdf = None
 
     def save_gdt_detail(self, invoice_id, header, items, hthdon):
         self.saved.append((invoice_id, header, items, hthdon))
@@ -168,7 +169,7 @@ class _Store:
 
     def fail_task(self, task, kind, msg, run_id):
         self.failed.append((kind, msg))
-        return "pending"
+        return self.fail_status
 
 
 def _k_task(**kw):
@@ -180,14 +181,17 @@ def _k_task(**kw):
 def batch(monkeypatch, tmp_path):
     monkeypatch.setattr(invoice_job.time, "sleep", lambda s: None)
 
+    error_kind = {"kind": "not_ready"}
+
     def no_xml(*a, **k):
-        raise api_client.GDTError("XML không có sẵn trên GDT (500)", kind="not_ready")
+        raise api_client.GDTError("XML không có sẵn trên GDT (500)", kind=error_kind["kind"])
     monkeypatch.setattr(invoice_job, "_do_xml_task", no_xml)
     rendered = []
     monkeypatch.setattr(invoice_job.gdt_pdf, "render_html",
                         lambda html, bg=None: rendered.append(html) or b"%PDF-1.4 fake")
 
-    def run(store, task, detail):
+    def run(store, task, detail, kind="not_ready"):
+        error_kind["kind"] = kind
         calls = []
 
         def fake_detail(tok, nbmst, khhdon, shdon, khmshdon):
@@ -236,16 +240,49 @@ def test_detail_not_called_for_cash_register_or_already_fetched(batch):
         assert calls == []
 
 
-def test_coded_invoice_without_xml_gets_detail_and_gdt_pdf(batch, tmp_path):
-    """C… mà export-xml 500 ("Không tồn tại hồ sơ gốc của hóa đơn.") → lưu dòng hàng + PDF Thuế, XML vẫn thử lại."""
+FULL_C = {**WINMART, "khhdon": "C26TAA", "hthdon": 1}
+
+
+def test_coded_invoice_500_still_retries_xml_without_gdt_copy(batch):
+    """C… export-xml 500 lý do khác → còn lượt tải lại XML: chưa xem chi tiết, chưa dựng PDF Thuế."""
     store = _Store()
-    full = {**WINMART, "khhdon": "C26TAA", "hthdon": 1}
-    calls, stats = batch(store, _k_task(khhdon="C26TAA", hthdon=1, ngay_lap=None), full)
-    assert calls and store.saved and not store.no_source
-    [(kind, _)] = store.failed
-    assert kind == "not_ready"
+    calls, _ = batch(store, _k_task(khhdon="C26TAA", hthdon=1), FULL_C)
+    assert calls == [] and not store.saved and store.detail_pdf is None
+    assert store.failed == [("not_ready", store.failed[0][1])]
+
+
+def test_coded_invoice_500_dead_gets_gdt_copy_as_last_resort(batch, tmp_path):
+    """Hết 10 lượt (task dead) → cách cuối cùng: lưu chi tiết GDT + dựng PDF Thuế."""
+    store = _Store(fail_status="dead")
+    calls, stats = batch(store, _k_task(khhdon="C26TAA", hthdon=1, ngay_lap=None), FULL_C)
+    assert calls and store.saved and stats["xml_dead"] == 1
     inv_id, rel = store.detail_pdf
     assert inv_id == 7 and rel.startswith("pdf_gdt/") and (tmp_path / rel).read_bytes().startswith(b"%PDF")
+
+
+def test_no_record_builds_gdt_copy_at_once(batch, tmp_path):
+    """"Không tồn tại hồ sơ gốc" → không tải lại XML (dead ngay), dựng PDF Thuế luôn."""
+    assert invoice_job.job_policy.next_retry("no_record", 0)[0] == "dead"
+    store = _Store(fail_status="dead")
+    calls, _ = batch(store, _k_task(khhdon="C26TAA", hthdon=1), FULL_C, kind="no_record")
+    assert calls and store.failed[0][0] == "no_record" and store.detail_pdf[0] == 7
+
+
+def test_dead_with_detail_already_fetched_only_renders(batch):
+    store = _Store(fail_status="dead")
+    store.saved.append((7, {"tdlap": "2026-11-01T00:00:00"}, [], 1))
+    calls, _ = batch(store, _k_task(khhdon="C26TAA", hthdon=1,
+                                    list_raw={"_gdt_detail_at": "2026-11-27T00:00:00+00:00"}), FULL_C)
+    assert calls == [] and store.detail_pdf[0] == 7
+
+
+def test_k_regular_invoice_gets_pdf_only_when_dead(batch):
+    store = _Store()
+    batch(store, _k_task(khhdon="K26TTM", shdon=2254), WINMART)
+    assert store.saved and store.detail_pdf is None
+    store = _Store(fail_status="dead")
+    batch(store, _k_task(khhdon="K26TTM", shdon=2254), WINMART)
+    assert store.detail_pdf[0] == 7
 
 
 def test_detail_can_be_switched_off(batch, monkeypatch):
@@ -307,8 +344,9 @@ def test_backfill_command(monkeypatch, tmp_path):
     sk = {"task_error_kind": "summary_only"}
     rows = [_k_task(**sk), _k_task(id=8, task_id=80, khhdon="K26TTM", shdon=2254, **sk),
             _k_task(id=9, task_id=90, shdon=5, **sk),
-            # export-xml 500 "Không tồn tại hồ sơ gốc" (task XML not_ready / dead): lưu + PDF, không requeue
-            _k_task(id=10, task_id=100, khhdon="C26TAA", shdon=77, task_error_kind="not_ready")]
+            # task XML dead (500 hết lượt / không tồn tại hồ sơ gốc): lưu + PDF, không requeue
+            _k_task(id=10, task_id=100, khhdon="C26TAA", shdon=77, task_error_kind="no_record",
+                    task_status="dead")]
     store = _CmdStore(rows)
     args = type("A", (), {"company": None, "limit": None, "redo": False})()
     assert invoice_job.cmd_gdt_detail(store, args) == 1            # có 1 HĐ lỗi
@@ -398,4 +436,8 @@ def test_500_message_kept_in_error(monkeypatch):
     monkeypatch.setattr(api_client._gdt_session, "get", lambda *a, **k: resp)
     with pytest.raises(api_client.GDTError) as ei:
         api_client._download_zip("tok", "0100686209", "K26DBK", 6636773, 1)
-    assert ei.value.kind == "not_ready" and "Không tồn tại hồ sơ gốc" in str(ei.value)
+    assert ei.value.kind == "no_record" and "Không tồn tại hồ sơ gốc" in str(ei.value)
+    resp._body = {"message": "Lỗi hệ thống"}
+    with pytest.raises(api_client.GDTError) as ei:
+        api_client._download_zip("tok", "0100686209", "K26DBK", 6636773, 1)
+    assert ei.value.kind == "not_ready"

@@ -310,7 +310,7 @@ python -X utf8 web/invoice_job.py status        # hộp chờ, lỗi, NCC chưa 
 python -X utf8 web/invoice_job.py requeue --status dead|no_source [--type xml|pdf] [--mst-tcgp X]
 python -X utf8 web/invoice_job.py set-provider --mst-tcgp X --source-id Y
 python -X utf8 web/invoice_job.py clean-temp [--company MST] [--apply]  # xóa ZIP cũ trong temp/ của HĐ đã có PDF Thuế (mặc định chỉ thống kê)
-python -X utf8 web/invoice_job.py gdt-detail [--company MST] [--limit N] [--redo]  # HĐ Thuế không có XML (bảng tổng hợp / export-xml 500): lưu chi tiết từ API "Xem hóa đơn" GDT + dựng PDF Thuế (gọi GDT, ~3–5 s/HĐ). Không --company = mọi công ty active
+python -X utf8 web/invoice_job.py gdt-detail [--company MST] [--limit N] [--redo]  # HĐ Thuế đã hết cách lấy XML (bảng tổng hợp / 500 dead / không tồn tại hồ sơ gốc): lưu chi tiết từ API "Xem hóa đơn" GDT + dựng PDF Thuế (gọi GDT, ~3–5 s/HĐ). Không --company = mọi công ty active
 python -X utf8 web/invoice_job.py gdt-pdf --detail [--company MST] [--limit N] [--redo]  # dựng PDF Thuế từ chi tiết GDT đã lưu (không gọi GDT). --redo: dựng lại cả bản đã có (file nằm ở máy khác / đổi khuôn). Chạy trên máy backend đọc output/ (.13)
 python -X utf8 web/invoice_job.py related-status [--apply]  # HĐ gốc đã có HĐ thay thế/điều chỉnh (XML) mà vẫn "gốc" → Bị thay thế/Bị điều chỉnh (không gọi GDT)
 # API nội bộ cho WeInvoice backend (06/11): đăng nhập thử GDT khi user thêm MST — chạy thường trực cạnh job
@@ -560,15 +560,21 @@ hệ thống chỉ chạy 1 việc 1 lúc. Mô hình mới tách người sinh v
   (sco-query, cần captcha) chưa làm. Tồn 3.066 HĐ `summary_only` (2.878 từ Excel): `gdt-detail` (cần `init-db` trước để nới
   CHECK `nguon`; chưa chạy thì lưu lỗi chỉ ghi log). Tắt: `INVOICE_GDT_DETAIL=0`. API/web đọc thẳng `invoice_details`
   nên popup, Excel, kê khai VAT hiện các dòng này — chưa có nhãn "từ bảng tổng hợp".
-  **03/12 (theo user): mọi HĐ export-xml trả 500** (cả HĐ có mã `C…`, vd "Không tồn tại hồ sơ gốc của hóa đơn." — câu báo
-  của GDT nay ghi vào `last_error`) → lần 500 đầu tiên gọi API chi tiết **1 lần** (`_gdt_detail_at`), lưu dòng hàng
-  `gdt_detail` + **dựng PDF Thuế từ JSON** (`gdt_detail_view.py`: bố cục + CSS + nền trống đồng của GDT lấy nguyên từ ZIP,
-  `assets/gdt_view/`; không QR, không khung chữ ký, chân trang ghi "bản dựng từ dữ liệu tra cứu") → `output/pdf_gdt/…` +
-  **`invoices.gdt_pdf_path`** (cột mới, cần `init-db`). Task XML vẫn thử lại theo `not_ready` (10 lần/10 ngày rồi `dead`).
-  Bị thay khi có nguồn tốt hơn: XML (Thuế / mail / tải lên) ghi đè dòng `gdt_detail`; PDF gốc (`invoice_pdf`: NCC / mail /
-  tải lên) thắng bản Thuế; ZIP Thuế về sau → `invoice_xml.gdt_pdf_path` ưu tiên hơn. Backend phải đọc
-  `COALESCE(x.gdt_pdf_path, i.gdt_pdf_path)` (chưa sửa). Bù HĐ cũ: `gdt-detail` (nay nhận cả task `not_ready` pending/dead,
-  không requeue chúng) và `gdt-pdf --detail` (dựng từ DB cho HĐ đã xem chi tiết, không gọi GDT).
+  **03/12 (theo user): PDF Thuế từ chi tiết GDT là CÁCH CUỐI CÙNG** — chỉ khi hết cách lấy XML từ Thuế:
+  | Trường hợp | Xử lý |
+  | --- | --- |
+  | 500 "Không tồn tại hồ sơ gốc của hóa đơn." (kind `no_record`, `api_client._no_record`) | không tải lại XML (`dead` ngay) → dựng PDF Thuế luôn |
+  | 500 lý do khác (`not_ready`, cả HĐ `C…`) | tải lại XML 1 lần/ngày, tối đa 10 lần; chỉ khi task thành `dead` mới dựng |
+  | HĐ không mã gửi theo bảng tổng hợp (hthdon=2 → `summary_only`) | dựng ngay |
+  HĐ `K…` từ Excel (thiếu hthdon) vẫn xem chi tiết ở lần 500 đầu để biết có phải bảng tổng hợp không; hthdon≠2 thì lưu dòng
+  hàng nhưng chưa dựng PDF (chờ `dead`). Câu báo của GDT ghi vào `last_error`. Dựng = lưu dòng hàng `gdt_detail` + **PDF từ
+  JSON** (`gdt_detail_view.py`: bố cục + CSS + nền trống đồng của GDT lấy nguyên từ ZIP, `assets/gdt_view/`; không QR, không
+  khung chữ ký, chân trang ghi "bản dựng từ dữ liệu tra cứu") → `output/pdf_gdt/…` + **`invoices.gdt_pdf_path`** (cột mới, cần
+  `init-db`). Bị thay khi có nguồn tốt hơn: XML (Thuế / mail / tải lên) ghi đè dòng `gdt_detail`; PDF gốc (`invoice_pdf`: NCC /
+  mail / tải lên) thắng bản Thuế; ZIP Thuế về sau → `invoice_xml.gdt_pdf_path` ưu tiên hơn. Backend đọc
+  `COALESCE(x.gdt_pdf_path, i.gdt_pdf_path)` (sửa 03/12). Bù HĐ cũ: `gdt-detail` và `gdt-pdf --detail` — cả hai chỉ nhận HĐ
+  có task XML đã hết cách (`summary_only`, hoặc `dead` + `not_ready`/`no_record`; `invoice_store.XML_EXHAUSTED_SQL`).
+  03/12 đã gỡ `gdt_pdf_path` của 4 HĐ dựng sớm khi task XML còn `pending` (C26TYY-36, C26TAB-6037, K26TEM-19057030, C26TAA-11375).
 - **Trạng thái HĐ gốc khi có HĐ thay thế / điều chỉnh** (27/11, UI Spec v1.2 §3.15): dòng `invoices` không bao giờ cập nhật
   lại từ danh sách GDT (upsert bỏ qua HĐ đã có), nên HĐ gốc lưu trước khi bị thay thế giữ mãi `tthai` 1 (đếm 27/11: 55/400 HĐ
   gốc có trong DB; 345 còn lại GDT đã trả 4/5). Nay `_save_xml` (mọi đường: Thuế, mail, tải lên, cổng NCC) gọi

@@ -320,6 +320,7 @@ _MISSING_REASONS = (
     ("running", "đang tải tiếp ở nền, xem lại sau ít phút"),
     ("not_ready", "Cục Thuế chưa có XML (HĐ mới cấp mã), hệ thống tự tải lại sau"),
     ("summary_only", "không mã gửi theo bảng tổng hợp — Cục Thuế không có XML, chờ XML từ email người bán"),
+    ("no_record", "Cục Thuế báo không tồn tại hồ sơ gốc — đã dùng bản PDF dựng từ dữ liệu Cục Thuế, chờ XML từ email / tải lên"),
     ("retry", "lỗi tạm thời khi tải, hệ thống tự thử lại"),
     ("failed", "tải lỗi nhiều lần — bấm \"Lấy XML còn thiếu\" để thử lại"),
 )
@@ -336,6 +337,8 @@ def xml_outcome(rows: list[dict]) -> dict:
         st, kind = r.get("status"), r.get("error_kind")
         if st == "running":
             missing["running"] += 1
+        elif kind == "no_record":
+            missing["no_record"] += 1
         elif kind in ("summary_only",) or st == "no_source":
             missing["summary_only"] += 1
         elif st == "dead":
