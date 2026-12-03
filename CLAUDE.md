@@ -310,7 +310,8 @@ python -X utf8 web/invoice_job.py status        # hộp chờ, lỗi, NCC chưa 
 python -X utf8 web/invoice_job.py requeue --status dead|no_source [--type xml|pdf] [--mst-tcgp X]
 python -X utf8 web/invoice_job.py set-provider --mst-tcgp X --source-id Y
 python -X utf8 web/invoice_job.py clean-temp [--company MST] [--apply]  # xóa ZIP cũ trong temp/ của HĐ đã có PDF Thuế (mặc định chỉ thống kê)
-python -X utf8 web/invoice_job.py gdt-detail [--company MST] [--limit N] [--redo]  # HĐ Thuế không có XML: lưu chi tiết từ API "Xem hóa đơn" GDT (gọi GDT)
+python -X utf8 web/invoice_job.py gdt-detail [--company MST] [--limit N] [--redo]  # HĐ Thuế không có XML (bảng tổng hợp / export-xml 500): lưu chi tiết từ API "Xem hóa đơn" GDT + dựng PDF Thuế (gọi GDT, ~3–5 s/HĐ). Không --company = mọi công ty active
+python -X utf8 web/invoice_job.py gdt-pdf --detail [--company MST] [--limit N] [--redo]  # dựng PDF Thuế từ chi tiết GDT đã lưu (không gọi GDT). --redo: dựng lại cả bản đã có (file nằm ở máy khác / đổi khuôn). Chạy trên máy backend đọc output/ (.13)
 python -X utf8 web/invoice_job.py related-status [--apply]  # HĐ gốc đã có HĐ thay thế/điều chỉnh (XML) mà vẫn "gốc" → Bị thay thế/Bị điều chỉnh (không gọi GDT)
 # API nội bộ cho WeInvoice backend (06/11): đăng nhập thử GDT khi user thêm MST — chạy thường trực cạnh job
 python -X utf8 web/internal_api.py    # POST /internal/gdt/login-test, X-Api-Key = SCRAPING_INTERNAL_API_KEY, mặc định 127.0.0.1:8090
@@ -334,6 +335,23 @@ powershell -ExecutionPolicy Bypass -File scripts\register_batch_tasks.ps1 [-Only
 # Test phần hóa đơn (offline; test DB tự skip khi không có TEST_DATABASE_URL).
 # PowerShell không tự mở rộng tests/test_pdf_*.py → dùng -k thay vì glob.
 python -X utf8 -m pytest tests -q -k "invoice or xml_parser or fetch_pdf or pdf_ or mail or main_auto"
+```
+
+```powershell
+# Cập nhật server sau khi pull code mới (đứng ở thư mục dự án; Run as Administrator để restart task)
+git pull
+python -X utf8 web\invoice_job.py init-db                         # schema đổi thì bắt buộc, chạy lại không sao
+"Invoice Worker XML","Invoice Worker PDF","Invoice WeInvoice API","Invoice WeInvoice Worker" | ForEach-Object { Stop-ScheduledTask -TaskName $_; Start-ScheduledTask -TaskName $_ }
+
+# Xem trạng thái task
+Get-ScheduledTask -TaskName "Invoice*" | ForEach-Object { $i = $_ | Get-ScheduledTaskInfo; [pscustomobject]@{Task=$_.TaskName; State=$_.State; LastRun=$i.LastRunTime; Result=$i.LastTaskResult} } | Format-Table -AutoSize
+
+# Xem log realtime (Ctrl+C thoát; sang tháng mới phải chạy lại vì đổi file). Log ở <INVOICE_OUTPUT_DIR>\logs\
+Get-Content "output\logs\invoice_job_$(Get-Date -Format yyyy-MM).log" -Tail 50 -Wait -Encoding UTF8
+Get-Content "output\logs\invoice_job_$(Get-Date -Format yyyy-MM).log" -Tail 50 -Wait -Encoding UTF8 | Select-String "Chi tiết GDT|PDF Thuế|XML không có sẵn"   # chỉ phần PDF Thuế
+# Lọc lỗi PDF Thuế / chi tiết GDT trong log (không ra dòng nào là tốt)
+Select-String -Path "output\logs\invoice_job_$(Get-Date -Format yyyy-MM).log" -Encoding UTF8 -Pattern "Không dựng được PDF Thuế|Không lưu được chi tiết GDT|Chi tiết GDT .* lỗi" | Select-Object -Last 30 | ForEach-Object { $_.Line }
+Get-Content "output\logs\internal_api_$(Get-Date -Format yyyy-MM).log" -Tail 50 -Encoding UTF8   # API nội bộ (đăng nhập thử GDT)
 ```
 
 ```powershell
