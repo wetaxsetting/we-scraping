@@ -608,6 +608,20 @@ class GDTAuthError(GDTError):
 _GDTError = GDTError  # tên cũ, giữ cho code đang dùng
 
 
+def _error_message(r) -> str:
+    """Câu báo lỗi GDT trong thân phản hồi (vd 500 "Không tồn tại hồ sơ gốc của hóa đơn.") — để ghi log/last_error."""
+    try:
+        js = r.json()
+    except Exception:  # noqa: BLE001
+        js = None
+    if isinstance(js, dict):
+        for k in ("message", "error", "detail", "title"):
+            if isinstance(js.get(k), str) and js[k].strip():
+                return js[k].strip()[:300]
+    text = (getattr(r, "text", "") or "").strip()
+    return text[:300] if text and not text.startswith("<") else ""
+
+
 def _download_zip(token: str, nbmst: str, khhdon: str,
                   shdon: int, khmshdon: int, use_sco: bool = False) -> bytes:
     params = {"nbmst": nbmst, "khhdon": khhdon, "shdon": shdon, "khmshdon": khmshdon}
@@ -624,7 +638,8 @@ def _download_zip(token: str, nbmst: str, khhdon: str,
     if r.status_code == 429:
         raise GDTError("429 – Quá nhiều request, cần chờ", kind="rate_limit")
     if r.status_code == 500:
-        raise GDTError("XML không có sẵn trên GDT (500)", kind="not_ready")
+        msg = _error_message(r)
+        raise GDTError("XML không có sẵn trên GDT (500)" + (f": {msg}" if msg else ""), kind="not_ready")
     if r.status_code in (502, 503, 504):
         raise GDTError(f"GDT quá tải ({r.status_code})", kind="server")
     if not r.ok:

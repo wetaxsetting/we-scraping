@@ -67,6 +67,7 @@ load_dotenv(ROOT / ".env")
 
 import api_client                                 # noqa: E402
 import gdt_detail                                 # noqa: E402
+import gdt_detail_view                            # noqa: E402
 import gdt_login_guard                            # noqa: E402
 import gdt_pdf                                    # noqa: E402
 import job_policy                                 # noqa: E402
@@ -467,17 +468,50 @@ def _no_xml_on_gdt(task: dict, kind: str) -> bool:
             and str(task.get("khhdon") or "").upper().startswith("K"))
 
 
+def _want_gdt_detail(task: dict, kind: str) -> bool:
+    """
+    export-xml trả 500 (`not_ready`: "XML chưa có", "Không tồn tại hồ sơ gốc của hóa đơn."…) → xem chi tiết
+    trên GDT 1 lần (HĐ có mã lẫn không mã): lưu dòng hàng + dựng PDF Thuế, để HĐ không bao giờ trắng trơn
+    trong lúc chờ XML / mail / người dùng tải lên. Đã xem rồi (`_gdt_detail_at`) thì thôi.
+    """
+    raw = task.get("list_raw") or {}
+    return kind == "not_ready" and not (isinstance(raw, dict) and raw.get("_gdt_detail_at"))
+
+
+def save_detail_pdf(store, task: dict, out_dir: Path) -> str | None:
+    """PDF "bản của Thuế" dựng từ chi tiết GDT đã lưu trong DB → <out>/pdf_gdt/… + invoices.gdt_pdf_path.
+    HĐ đã có XML → None (bản từ ZIP / PDF gốc lo). Lỗi chỉ ghi log."""
+    if not gdt_pdf.enabled():
+        return None
+    data = store.detail_view_data(task["id"])
+    if data is None:
+        return None
+    inv, lines = data
+    try:
+        pdf = gdt_pdf.render_html(gdt_detail_view.build_html(inv, lines), gdt_detail_view.BG_FILE)
+    except gdt_pdf.GdtPdfError as e:
+        log.warning("[%s] Không dựng được PDF Thuế (từ chi tiết GDT) cho %s: %s",
+                    task.get("company_mst"), _label(task), e)
+        return None
+    path = invoice_path(out_dir, "pdf_gdt", task, task["company_mst"], "pdf")
+    atomic_write(path, pdf)
+    rel = path.relative_to(out_dir).as_posix()
+    store.set_detail_pdf(task["id"], rel)
+    return rel
+
+
 def gdt_detail_enabled() -> bool:
     """INVOICE_GDT_DETAIL=0 tắt việc xem chi tiết HĐ trên GDT khi Thuế không có XML (mặc định bật)."""
     return os.getenv("INVOICE_GDT_DETAIL", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
-def fetch_gdt_detail(store, tokens, task: dict, raise_errors: bool = False) -> dict | None:
+def fetch_gdt_detail(store, tokens, task: dict, raise_errors: bool = False,
+                     out_dir: Path | None = None) -> dict | None:
     """
     HĐ Thuế không có XML → API "Xem hóa đơn" của GDT → lưu phần đầu + dòng hàng (nguon='gdt_detail').
     Trả JSON GDT (để biết hthdon) hoặc None khi không gọi / không lấy được. Lỗi chỉ ghi log: đây là
     nguồn dự phòng, không được làm hỏng task XML (`raise_errors`: lệnh `gdt-detail` tự đếm lỗi GDT).
-    Chưa làm cho HĐ máy tính tiền (sco-query cần captcha).
+    Chưa làm cho HĐ máy tính tiền (sco-query cần captcha). `out_dir`: lưu xong thì dựng luôn PDF Thuế.
     """
     mst = tokens.mst
     if not gdt_detail_enabled() or str(task.get("sub_type") or "").endswith("-mtt"):
@@ -504,9 +538,10 @@ def fetch_gdt_detail(store, tokens, task: dict, raise_errors: bool = False) -> d
         log.warning("[%s] Không lưu được chi tiết GDT %s: %s", mst, _label(task), e)
         return None
     if saved:
-        log.info("[%s] Chi tiết GDT %s: hthdon %s, %d dòng%s, tổng %s", mst, _label(task), js.get("hthdon"),
+        pdf = save_detail_pdf(store, task, out_dir) if out_dir is not None else None
+        log.info("[%s] Chi tiết GDT %s: hthdon %s, %d dòng%s, tổng %s%s", mst, _label(task), js.get("hthdon"),
                  len(items), " (tổng theo thuế suất, bảng tổng hợp)" if gdt_detail.summary_table(js) else "",
-                 _money(js.get("tgtttbso")))
+                 _money(js.get("tgtttbso")), f", PDF Thuế {pdf}" if pdf else "")
     return js
 
 
@@ -549,10 +584,11 @@ def xml_batch(store, company, tokens, breaker, run_id, batch, stats, out_dir,
                 wait = min(RATE_LIMIT_PAUSE_SECONDS * 2 ** (breaker.consecutive - 1), RATE_LIMIT_PAUSE_MAX)
                 log.warning("[%s] GDT 429 → nghỉ %d s", mst, wait)
                 time.sleep(wait)
-            detail = fetch_gdt_detail(store, tokens, task) if _no_xml_on_gdt(task, kind) else None
+            detail = (fetch_gdt_detail(store, tokens, task, out_dir=out_dir)
+                      if _want_gdt_detail(task, kind) else None)
             if detail is not None:
                 stats["xml_gdt_detail"] += 1
-            if detail is not None and not gdt_detail.summary_table(detail):
+            if detail is not None and not gdt_detail.summary_table(detail) and _no_xml_on_gdt(task, kind):
                 # GDT xác nhận HĐ thường (hthdon≠2) → XML chỉ chưa sẵn sàng: thử tải lại theo lịch not_ready
                 status = store.fail_task(task, "not_ready", f"XML chưa có trên GDT (500), HĐ hthdon="
                                          f"{detail.get('hthdon')} → đã lưu chi tiết từ GDT, tải lại XML sau", run_id)
@@ -1427,8 +1463,14 @@ def cmd_clean_temp(store, args) -> int:
 
 
 def cmd_gdt_pdf(store, args) -> int:
-    """Dựng bù PDF của Thuế từ ZIP đã lưu ở <out>/temp/ (không gọi GDT)."""
+    """Dựng bù PDF của Thuế từ ZIP đã lưu ở <out>/temp/ (không gọi GDT).
+    `--detail`: HĐ không có XML — dựng từ chi tiết GDT đã lưu trong DB."""
     out_dir = output_dir()
+    if args.detail:
+        rows = store.detail_pdf_candidates(args.company, args.limit, redo=args.redo)
+        done = sum(1 for r in rows if save_detail_pdf(store, dict(r), out_dir))
+        print(f"PDF của Thuế từ chi tiết GDT: dựng {done}, lỗi {len(rows) - done} — trên {len(rows)} HĐ")
+        return 0 if done == len(rows) else 1
     rows = store.gdt_pdf_candidates(args.company, args.limit, include_with_pdf=args.all, redo=args.redo)
     done = no_zip = failed = 0
     for i, row in enumerate(rows, 1):
@@ -1455,6 +1497,7 @@ def cmd_gdt_detail(store, args) -> int:
     về hộp chờ để tải lại XML. Gọi GDT bằng token đang có, hết hạn thì đăng nhập như job.
     """
     rows = store.gdt_detail_candidates(args.company, args.limit, redo=args.redo)
+    out_dir = output_dir()
     companies = {c["company_mst"]: c for c in store.active_companies()}
     stats = Counter()
     run_id = store.start_run("gdt-detail")
@@ -1473,7 +1516,7 @@ def cmd_gdt_detail(store, args) -> int:
                 stats["skipped"] += len(tasks) - i
                 break
             try:
-                js = fetch_gdt_detail(store, tokens, task, raise_errors=True)
+                js = fetch_gdt_detail(store, tokens, task, raise_errors=True, out_dir=out_dir)
             except LoginError as e:
                 log.warning("[%s] Không đăng nhập được GDT: %s → bỏ qua %d HĐ", mst, e, len(tasks) - i)
                 stats["skipped"] += len(tasks) - i
@@ -1494,16 +1537,19 @@ def cmd_gdt_detail(store, args) -> int:
                 stats["not_saved"] += 1
             elif gdt_detail.summary_table(js):
                 stats["summary"] += 1
+            elif task.get("task_error_kind") != "summary_only":
+                stats["no_xml"] += 1     # export-xml 500 (vd không tồn tại hồ sơ gốc): giữ lịch tải lại XML như cũ
             else:
                 store.requeue_tasks([task["task_id"]])
                 stats["full_requeued"] += 1
                 log.info("[%s] %s không gửi theo bảng tổng hợp (hthdon=%s) → tải lại XML", mst, _label(task),
                          js.get("hthdon"))
             time.sleep(XML_THROTTLE_SECONDS)
-    summary = {k: stats[k] for k in ("summary", "full_requeued", "not_saved", "failed", "skipped")}
+    summary = {k: stats[k] for k in ("summary", "full_requeued", "no_xml", "not_saved", "failed", "skipped")}
     store.finish_run(run_id, "partial" if stats["failed"] or stats["skipped"] else "ok", summary)
     print(f"Chi tiết GDT: {len(rows)} HĐ → bảng tổng hợp (lưu tổng theo thuế suất) {stats['summary']}, "
-          f"HĐ thường (đã lưu dòng hàng, tải lại XML) {stats['full_requeued']}, không lưu {stats['not_saved']}, "
+          f"HĐ thường (đã lưu dòng hàng, tải lại XML) {stats['full_requeued']}, "
+          f"Thuế không có XML (đã lưu dòng hàng + PDF Thuế) {stats['no_xml']}, không lưu {stats['not_saved']}, "
           f"lỗi {stats['failed']}, bỏ qua {stats['skipped']}")
     return 0 if not stats["failed"] and not stats["skipped"] else 1
 
@@ -1625,8 +1671,10 @@ def main(argv=None) -> int:
     p.add_argument("--limit", type=int)
     p.add_argument("--all", action="store_true", help="cả HĐ đã có PDF gốc NCC")
     p.add_argument("--redo", action="store_true", help="dựng lại cả bản đã có (sau khi đổi cách dựng)")
+    p.add_argument("--detail", action="store_true",
+                   help="HĐ không có XML: dựng từ chi tiết GDT đã lưu (sau gdt-detail), không cần ZIP")
 
-    p = sub.add_parser("gdt-detail", help="xem chi tiết trên GDT cho HĐ Thuế không có XML (bảng tổng hợp)")
+    p = sub.add_parser("gdt-detail", help="xem chi tiết trên GDT cho HĐ Thuế không có XML (bảng tổng hợp / export-xml 500) + dựng PDF Thuế")
     p.add_argument("--company", help="chỉ 1 MST")
     p.add_argument("--limit", type=int)
     p.add_argument("--redo", action="store_true", help="xem lại cả HĐ đã xem")

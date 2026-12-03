@@ -154,6 +154,15 @@ class _Store:
         self.saved.append((invoice_id, header, items, hthdon))
         return self.save_result
 
+    def detail_view_data(self, invoice_id):
+        if not self.saved:
+            return None
+        _, header, items, _ = self.saved[-1]
+        return {"khhdon": "K26TPA", "shdon": 910007, "khmshdon": 1, **header}, items
+
+    def set_detail_pdf(self, invoice_id, path):
+        self.detail_pdf = (invoice_id, path)
+
     def mark_no_source(self, task, reason, run_id, kind="no_source"):
         self.no_source.append((kind, reason))
 
@@ -174,6 +183,9 @@ def batch(monkeypatch, tmp_path):
     def no_xml(*a, **k):
         raise api_client.GDTError("XML không có sẵn trên GDT (500)", kind="not_ready")
     monkeypatch.setattr(invoice_job, "_do_xml_task", no_xml)
+    rendered = []
+    monkeypatch.setattr(invoice_job.gdt_pdf, "render_html",
+                        lambda html, bg=None: rendered.append(html) or b"%PDF-1.4 fake")
 
     def run(store, task, detail):
         calls = []
@@ -218,10 +230,22 @@ def test_detail_error_keeps_old_behaviour(batch):
     assert kind == "summary_only" and "đã lưu" not in reason
 
 
-def test_detail_not_called_for_coded_or_cash_register_or_known_hthdon(batch):
-    for task in (_k_task(khhdon="C26TAA"), _k_task(sub_type="mua-mtt"), _k_task(hthdon=0)):
+def test_detail_not_called_for_cash_register_or_already_fetched(batch):
+    for task in (_k_task(sub_type="mua-mtt"), _k_task(list_raw={"_gdt_detail_at": "2026-11-27T00:00:00+00:00"})):
         calls, _ = batch(_Store(), task, EVN)
         assert calls == []
+
+
+def test_coded_invoice_without_xml_gets_detail_and_gdt_pdf(batch, tmp_path):
+    """C… mà export-xml 500 ("Không tồn tại hồ sơ gốc của hóa đơn.") → lưu dòng hàng + PDF Thuế, XML vẫn thử lại."""
+    store = _Store()
+    full = {**WINMART, "khhdon": "C26TAA", "hthdon": 1}
+    calls, stats = batch(store, _k_task(khhdon="C26TAA", hthdon=1, ngay_lap=None), full)
+    assert calls and store.saved and not store.no_source
+    [(kind, _)] = store.failed
+    assert kind == "not_ready"
+    inv_id, rel = store.detail_pdf
+    assert inv_id == 7 and rel.startswith("pdf_gdt/") and (tmp_path / rel).read_bytes().startswith(b"%PDF")
 
 
 def test_detail_can_be_switched_off(batch, monkeypatch):
@@ -266,10 +290,13 @@ class _CmdStore(_Store):
         return len(ids)
 
 
-def test_backfill_command(monkeypatch):
+def test_backfill_command(monkeypatch, tmp_path):
     monkeypatch.setattr(invoice_job.time, "sleep", lambda s: None)
+    monkeypatch.setattr(invoice_job, "output_dir", lambda: tmp_path)
+    monkeypatch.setattr(invoice_job.gdt_pdf, "render_html", lambda html, bg=None: b"%PDF-1.4 fake")
     monkeypatch.setattr(invoice_job, "TokenProvider", lambda store, company, stats: _Tokens())
-    answers = {910007: EVN, 2254: WINMART, 5: api_client.GDTError("GDT quá tải (503)", kind="server")}
+    answers = {910007: EVN, 2254: WINMART, 5: api_client.GDTError("GDT quá tải (503)", kind="server"),
+               77: {**WINMART, "khhdon": "C26TAA", "hthdon": 1}}
 
     def fake_detail(tok, nbmst, khhdon, shdon, khmshdon):
         a = answers[shdon]
@@ -277,15 +304,20 @@ def test_backfill_command(monkeypatch):
             raise a
         return a
     monkeypatch.setattr(invoice_job.api_client, "fetch_invoice_detail_json", fake_detail)
-    rows = [_k_task(), _k_task(id=8, task_id=80, khhdon="K26TTM", shdon=2254), _k_task(id=9, task_id=90, shdon=5)]
+    sk = {"task_error_kind": "summary_only"}
+    rows = [_k_task(**sk), _k_task(id=8, task_id=80, khhdon="K26TTM", shdon=2254, **sk),
+            _k_task(id=9, task_id=90, shdon=5, **sk),
+            # export-xml 500 "Không tồn tại hồ sơ gốc" (task XML not_ready / dead): lưu + PDF, không requeue
+            _k_task(id=10, task_id=100, khhdon="C26TAA", shdon=77, task_error_kind="not_ready")]
     store = _CmdStore(rows)
     args = type("A", (), {"company": None, "limit": None, "redo": False})()
     assert invoice_job.cmd_gdt_detail(store, args) == 1            # có 1 HĐ lỗi
     assert store.requeued == [80]                                   # HĐ thường → tải lại XML
-    assert [s[0] for s in store.saved] == [7, 8]
+    assert [s[0] for s in store.saved] == [7, 8, 10]
+    assert store.detail_pdf[0] == 10
     status, stats = store.runs[-1]
-    assert status == "partial" and stats == {"summary": 1, "full_requeued": 1, "not_saved": 0, "failed": 1,
-                                             "skipped": 0}
+    assert status == "partial" and stats == {"summary": 1, "full_requeued": 1, "no_xml": 1, "not_saved": 0,
+                                             "failed": 1, "skipped": 0}
 
 
 # ---------------------------------------------------------------- store
@@ -331,3 +363,39 @@ def test_store_keeps_existing_list_values_and_tags_lines():
     assert "%s::jsonb || COALESCE(list_raw" in update and "hthdon = COALESCE(hthdon" in update
     assert any("DELETE FROM invoice_details" in s for s in cur.sql)
     assert "INSERT INTO invoice_details" in cur.sql[-1]
+
+
+# ---------------------------------------------------------------- PDF Thuế dựng từ chi tiết
+
+def test_detail_view_html_has_header_lines_totals_and_note():
+    import gdt_detail_view
+    html = gdt_detail_view.build_html({**EVN, "nbten": "TỔNG CÔNG TY ĐIỆN LỰC <HCM>", "tdlap": "2026-10-11T17:00:00Z",
+                                       "tgtttbchu": "Một triệu"}, gdt_detail.items(EVN))
+    assert "K26TPA" in html and "910007" in html and "Ngày 12 tháng 10 năm 2026" in html   # tdlap UTC → ngày VN
+    assert "&lt;HCM&gt;" in html                                                         # escape
+    assert "1.250.612" in html and "1.350.661" in html and "kWh" in html and "454" in html
+    assert gdt_detail_view.NOTE_SUMMARY in html                                          # hthdon=2
+    assert "viewinvoice-bg.jpg" in html and "bg-container" in html                        # CSS của GDT
+
+
+def test_detail_view_rate_summary_falls_back_to_lines():
+    import gdt_detail_view
+    rows = gdt_detail_view._rate_summary({}, gdt_detail.items(VNA))
+    assert dict((r, (a, t)) for r, a, t in rows) == {"KKKNT": (234362.0, 0.0), "8%": (5801333.0, 464667.0)}
+
+
+@pytest.mark.parametrize("v, out", [(1250612.0, "1.250.612"), (12.5, "12,5"), (-3000, "-3.000"), (None, "")])
+def test_money_format(v, out):
+    import gdt_detail_view
+    assert gdt_detail_view.money(v) == out
+
+
+def test_500_message_kept_in_error(monkeypatch):
+    class R(_Resp):
+        pass
+    resp = R(500, {"message": "Không tồn tại hồ sơ gốc của hóa đơn."})
+    resp.content = b""
+    monkeypatch.setattr(api_client._gdt_session, "get", lambda *a, **k: resp)
+    with pytest.raises(api_client.GDTError) as ei:
+        api_client._download_zip("tok", "0100686209", "K26DBK", 6636773, 1)
+    assert ei.value.kind == "not_ready" and "Không tồn tại hồ sơ gốc" in str(ei.value)

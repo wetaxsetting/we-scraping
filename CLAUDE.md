@@ -542,6 +542,15 @@ hệ thống chỉ chạy 1 việc 1 lúc. Mô hình mới tách người sinh v
   (sco-query, cần captcha) chưa làm. Tồn 3.066 HĐ `summary_only` (2.878 từ Excel): `gdt-detail` (cần `init-db` trước để nới
   CHECK `nguon`; chưa chạy thì lưu lỗi chỉ ghi log). Tắt: `INVOICE_GDT_DETAIL=0`. API/web đọc thẳng `invoice_details`
   nên popup, Excel, kê khai VAT hiện các dòng này — chưa có nhãn "từ bảng tổng hợp".
+  **03/12 (theo user): mọi HĐ export-xml trả 500** (cả HĐ có mã `C…`, vd "Không tồn tại hồ sơ gốc của hóa đơn." — câu báo
+  của GDT nay ghi vào `last_error`) → lần 500 đầu tiên gọi API chi tiết **1 lần** (`_gdt_detail_at`), lưu dòng hàng
+  `gdt_detail` + **dựng PDF Thuế từ JSON** (`gdt_detail_view.py`: bố cục + CSS + nền trống đồng của GDT lấy nguyên từ ZIP,
+  `assets/gdt_view/`; không QR, không khung chữ ký, chân trang ghi "bản dựng từ dữ liệu tra cứu") → `output/pdf_gdt/…` +
+  **`invoices.gdt_pdf_path`** (cột mới, cần `init-db`). Task XML vẫn thử lại theo `not_ready` (10 lần/10 ngày rồi `dead`).
+  Bị thay khi có nguồn tốt hơn: XML (Thuế / mail / tải lên) ghi đè dòng `gdt_detail`; PDF gốc (`invoice_pdf`: NCC / mail /
+  tải lên) thắng bản Thuế; ZIP Thuế về sau → `invoice_xml.gdt_pdf_path` ưu tiên hơn. Backend phải đọc
+  `COALESCE(x.gdt_pdf_path, i.gdt_pdf_path)` (chưa sửa). Bù HĐ cũ: `gdt-detail` (nay nhận cả task `not_ready` pending/dead,
+  không requeue chúng) và `gdt-pdf --detail` (dựng từ DB cho HĐ đã xem chi tiết, không gọi GDT).
 - **Trạng thái HĐ gốc khi có HĐ thay thế / điều chỉnh** (27/11, UI Spec v1.2 §3.15): dòng `invoices` không bao giờ cập nhật
   lại từ danh sách GDT (upsert bỏ qua HĐ đã có), nên HĐ gốc lưu trước khi bị thay thế giữ mãi `tthai` 1 (đếm 27/11: 55/400 HĐ
   gốc có trong DB; 345 còn lại GDT đã trả 4/5). Nay `_save_xml` (mọi đường: Thuế, mail, tải lên, cổng NCC) gọi

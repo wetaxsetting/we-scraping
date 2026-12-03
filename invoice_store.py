@@ -426,15 +426,75 @@ class InvoiceStore:
             self.replace_details(cur, invoice_id, items, "gdt_detail")
         return True
 
+    def set_detail_pdf(self, invoice_id: int, pdf_path: str) -> None:
+        """PDF "bản của Thuế" dựng từ chi tiết GDT cho HĐ không có XML (gdt_detail_view)."""
+        with self._tx() as cur:
+            cur.execute("UPDATE invoices SET gdt_pdf_path=%s WHERE id=%s", (pdf_path, invoice_id))
+
+    def detail_view_data(self, invoice_id: int) -> tuple[dict, list[dict]] | None:
+        """Phần đầu (invoices + list_raw) + dòng hàng `gdt_detail` để dựng PDF; None khi HĐ đã có XML."""
+        with self._tx() as cur:
+            cur.execute("""
+                SELECT i.*, EXISTS (SELECT 1 FROM invoice_xml x WHERE x.invoice_id = i.id) AS has_xml
+                  FROM invoices i WHERE i.id = %s
+            """, (invoice_id,))
+            row = cur.fetchone()
+            if not row or row["has_xml"]:
+                return None
+            cur.execute("""
+                SELECT stt, tinh_chat, ma_hhdv, ten_hhdv, don_vi_tinh, so_luong, don_gia, tl_ck, st_ck,
+                       thanh_tien, thue_suat, tien_thue
+                  FROM invoice_details WHERE invoice_id = %s AND nguon = 'gdt_detail' ORDER BY line_no
+            """, (invoice_id,))
+            lines = [dict(r) for r in cur.fetchall()]
+        inv = dict(row.get("list_raw") or {})
+        for k in ("company_mst", "nbmst", "nbten", "nmmst", "nmten", "khmshdon", "khhdon", "shdon",
+                  "ngay_lap", "hthdon"):
+            if row.get(k) is not None:
+                inv[k] = row[k]
+        for col, key in (("tien_chua_thue", "tgtcthue"), ("tien_thue", "tgtthue"), ("tong_tien", "tgtttbso")):
+            if inv.get(key) in (None, "") and row.get(col) is not None:
+                inv[key] = row[col]
+        return inv, lines
+
+    def detail_pdf_candidates(self, company_mst: str | None = None, limit: int | None = None,
+                              redo: bool = False) -> list[dict]:
+        """HĐ không có XML, đã xem chi tiết GDT (`_gdt_detail_at`), chưa có PDF dựng từ chi tiết."""
+        sql = """
+            SELECT i.id, i.company_mst, i.nbmst, i.khmshdon, i.khhdon, i.shdon, i.ngay_lap
+              FROM invoices i
+             WHERE COALESCE(i.list_raw, '{}'::jsonb) ? '_gdt_detail_at'
+               AND NOT EXISTS (SELECT 1 FROM invoice_xml x WHERE x.invoice_id = i.id)
+               AND (%s OR i.gdt_pdf_path IS NULL)
+        """
+        params: list = [redo]
+        if company_mst:
+            sql += " AND i.company_mst = %s"
+            params.append(company_mst)
+        sql += " ORDER BY i.ngay_lap DESC NULLS LAST, i.id DESC"
+        if limit:
+            sql += " LIMIT %s"
+            params.append(limit)
+        with self._tx() as cur:
+            cur.execute(sql, params)
+            return cur.fetchall()
+
     def gdt_detail_candidates(self, company_mst: str | None = None, limit: int | None = None,
                               redo: bool = False) -> list[dict]:
-        """HĐ Thuế không có XML (task XML `summary_only`) chưa xem chi tiết GDT (`list_raw._gdt_detail_at`)."""
+        """
+        HĐ Thuế không có XML chưa xem chi tiết GDT (`list_raw._gdt_detail_at`): task XML `summary_only`
+        (bảng tổng hợp) hoặc export-xml trả 500 (`not_ready`, kể cả đã `dead` — vd "Không tồn tại hồ sơ gốc").
+        Trừ HĐ máy tính tiền (sco-query cần captcha, chưa làm).
+        """
         sql = """
-            SELECT i.*, t.id AS task_id, t.attempts
+            SELECT i.*, t.id AS task_id, t.attempts, t.status AS task_status, t.error_kind AS task_error_kind
               FROM tasks t
               JOIN invoices i ON i.id = t.invoice_id
               JOIN companies c ON c.company_mst = i.company_mst AND c.active
-             WHERE t.task_type='xml' AND t.status='no_source' AND t.error_kind='summary_only'
+             WHERE t.task_type='xml'
+               AND ((t.status='no_source' AND t.error_kind='summary_only')
+                    OR (t.status IN ('pending', 'dead') AND t.error_kind='not_ready'))
+               AND i.sub_type NOT LIKE '%%-mtt'
                AND NOT EXISTS (SELECT 1 FROM invoice_xml x WHERE x.invoice_id = i.id)
                AND (%s OR NOT (COALESCE(i.list_raw, '{}'::jsonb) ? '_gdt_detail_at'))
         """

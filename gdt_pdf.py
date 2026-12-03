@@ -139,9 +139,25 @@ atexit.register(_renderer.close)
 
 def render(zip_bytes: bytes) -> bytes:
     """ZIP export-xml của GDT → PDF (bytes). Lỗi → GdtPdfError."""
+    return _render_in_tmp(lambda tmp: _extract(zip_bytes, tmp))
+
+
+def render_html(html: str, background: Path | None = None) -> bytes:
+    """Trang HTML tự dựng (gdt_detail_view) → PDF theo CSS in của GDT, kèm ảnh nền trống đồng."""
+    def prepare(tmp: Path) -> Path:
+        if background is not None and background.is_file():
+            shutil.copyfile(background, tmp / "viewinvoice-bg.jpg")
+        page = tmp / PAGE
+        page.write_text(html, encoding="utf-8")
+        _add_background(page)
+        return page
+    return _render_in_tmp(prepare)
+
+
+def _render_in_tmp(prepare) -> bytes:
     tmp = Path(tempfile.mkdtemp(prefix="gdtpdf_"))
     try:
-        page = _extract(zip_bytes, tmp)
+        page = prepare(tmp)
         try:
             pdf = _renderer.render(page)
         except GdtPdfError:
