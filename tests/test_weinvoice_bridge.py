@@ -183,3 +183,33 @@ def test_removed_from_weinvoice_means_rows_exist_and_all_deleted():
     assert weinvoice_bridge.removed_from_weinvoice(_StoreTx(_Cur([{"ok": True}, {"n": 1, "live": 0}])), "x") is True
     assert weinvoice_bridge.removed_from_weinvoice(_StoreTx(_Cur([{"ok": True}, {"n": 2, "live": 1}])), "x") is False
     assert weinvoice_bridge.removed_from_weinvoice(_StoreTx(_Cur([{"ok": True}, {"n": 0, "live": 0}])), "x") is False
+
+
+# ---------------------------------------------------------------- password_for: đúng tài khoản GDT (04/12)
+
+class _ParamCur(_Cur):
+    def __init__(self, results):
+        super().__init__(results)
+        self.params = []
+
+    def execute(self, sql, params=None):
+        super().execute(sql, params)
+        self.params.append(params)
+
+
+def test_password_for_never_takes_another_logins_password(monkeypatch):
+    """2 người dùng cùng MST với 2 tài khoản Thuế: tài khoản …-U002 không được nhận mật khẩu của …-U003."""
+    monkeypatch.setenv("WEINVOICE_SECRET_KEY", base64.b64encode(KEY).decode())
+    cur = _ParamCur([{"ok": True}, None])              # không có dòng nào của đúng tài khoản
+    assert weinvoice_bridge.password_for(_StoreTx(cur), "1201496252", "1201496252-U002") is None
+    sql, params = cur.sql[1], cur.params[1]
+    where = sql.split("ORDER BY")[0]
+    assert "COALESCE(c.gdt_user_id, c.cmpn_mst) = %s" in where      # lọc, không chỉ xếp ưu tiên
+    assert params == ("1201496252", "1201496252-U002")
+
+
+def test_password_for_blank_login_means_the_mst(monkeypatch):
+    monkeypatch.setenv("WEINVOICE_SECRET_KEY", base64.b64encode(KEY).decode())
+    cur = _ParamCur([{"ok": True}, {"gdt_pw_enc": _encrypt_like_java("mk-dung")}])
+    assert weinvoice_bridge.password_for(_StoreTx(cur), "1201496252") == "mk-dung"
+    assert cur.params[1] == ("1201496252", "1201496252")

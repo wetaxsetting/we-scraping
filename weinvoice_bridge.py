@@ -190,7 +190,11 @@ def mark_login_failed(store, mst: str, gdt_username: str | None, message: str) -
 
 
 def password_for(store, mst: str, gdt_username: str | None = None) -> str | None:
-    """Mật khẩu GDT mới nhất của `mst` trong WeInvoice (ưu tiên đúng tài khoản `gdt_username`)."""
+    """Mật khẩu GDT mới nhất của `mst` trong WeInvoice cho ĐÚNG tài khoản `gdt_username` (trống = MST).
+
+    04/12: không lùi sang mật khẩu của tài khoản khác cùng MST (2 người dùng, `…-U002` và `…-U003`): ghép
+    tài khoản này với mật khẩu tài khoản kia chỉ làm Thuế từ chối và ghi chặn đăng nhập.
+    """
     schema = app_schema()
     with store._tx() as cur:
         if not _table_exists(cur, schema):
@@ -200,8 +204,8 @@ def password_for(store, mst: str, gdt_username: str | None = None) -> str | None
               FROM {schema}.winv_cmpn_infm c
              WHERE c.cmpn_mst = %s AND c.conn_stts = 'CONNECTED' AND c.del_yn = 'N'
                AND c.gdt_pw_enc IS NOT NULL
-             ORDER BY (COALESCE(c.gdt_user_id, c.cmpn_mst) = %s) DESC,
-                      COALESCE(c.mod_dtm, c.reg_dtm) DESC
+               AND COALESCE(c.gdt_user_id, c.cmpn_mst) = %s
+             ORDER BY COALESCE(c.mod_dtm, c.reg_dtm) DESC
              LIMIT 1
         """, (mst, gdt_username or mst))
         row = cur.fetchone()
