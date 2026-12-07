@@ -15,7 +15,6 @@ Hợp đồng (backend README §"Engine contract"):
 | FETCH_XML | tải XML ngay cho các HĐ được chọn |
 | FETCH_PDF | gọi adapter NCC ngay cho 1 HĐ (mã/link tra cứu người dùng nhập được ưu tiên) |
 | IMPORT    | nhập file người dùng tải lên (lô `winv_upld_*` hoặc 1 file XML của 1 HĐ) |
-| TEST_DATA | nạp thư mục TestData (XML/, PDF/, ma_tra_cuu.csv) |
 | MAIL_SCAN | quét ngay 1 hộp mail người dùng kết nối (`mailbox_id`), chỉ gắn file vào HĐ của MST của hộp |
 
 Ngoài hàng đợi: cứ `WEINVOICE_MAIL_SCAN_MINUTES` phút (mặc định 30, 0 = tắt) quét mọi hộp mail CONNECTED
@@ -28,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import calendar
-import csv
 import hashlib
 import io
 import logging
@@ -62,7 +60,7 @@ from psycopg2.extras import Json                  # noqa: E402
 log = logging.getLogger("weinvoice_worker")
 
 ENGINE_USER = "engine"
-TYPES = ("SYNC", "FETCH_XML", "FETCH_PDF", "IMPORT", "TEST_DATA", "MAIL_SCAN")
+TYPES = ("SYNC", "FETCH_XML", "FETCH_PDF", "IMPORT", "MAIL_SCAN")
 POLL_SECONDS = 5.0
 STALE_MINUTES = 180             # RUNNING không cập nhật quá lâu = worker chết giữa chừng
 DB_LOST_MESSAGE = "Engine mất kết nối cơ sở dữ liệu giữa chừng — vui lòng chạy lại"
@@ -92,11 +90,6 @@ def storage_root() -> Path | None:
     """Thư mục file người dùng tải lên = WECMS_WEINVOICE_STORAGE_ROOT của backend."""
     raw = os.getenv("WEINVOICE_STORAGE_ROOT", "").strip()
     return Path(raw) if raw else None
-
-
-def test_data_dir() -> Path:
-    raw = os.getenv("WEINVOICE_TEST_DATA_DIR", "").strip()
-    return Path(raw) if raw else ROOT / "docs" / "WeInvoice_UI_Spec_v1.0" / "TestData"
 
 
 def stored_file(relative: str) -> bytes:
@@ -444,7 +437,7 @@ def ensure_company(store, mst: str, name: str | None) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Nhập file (IMPORT, TEST_DATA)
+# Nhập file (IMPORT)
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -860,8 +853,7 @@ class Worker:
         self.reqs = Requests(store)
         self.out_dir = out_dir or invoice_job.output_dir()
         self.handlers = {"SYNC": self.do_sync, "FETCH_XML": self.do_fetch_xml,
-                         "FETCH_PDF": self.do_fetch_pdf, "IMPORT": self.do_import,
-                         "TEST_DATA": self.do_test_data, "MAIL_SCAN": self.do_mail_scan}
+                         "FETCH_PDF": self.do_fetch_pdf, "IMPORT": self.do_import, "MAIL_SCAN": self.do_mail_scan}
         self._next_mail_check = 0.0
         self._interrupted: list = []    # (rqst_seq, progress, run_id) bỏ dở vì mất DB, đóng sau khi nối lại
 
@@ -1363,97 +1355,6 @@ class Worker:
             """, (invoice_id,))
         job.report("done")
         return "DONE", {"xml": "saved", "invoice_id": invoice_id}
-
-    # -- TEST_DATA ---------------------------------------------------------
-    def do_test_data(self, job: Job):
-        folder = test_data_dir()
-        if not folder.is_dir():
-            raise RequestFailed("no_folder")
-        xml_files = sorted(p for p in (folder / "XML").rglob("*") if p.suffix.lower() in (".xml", ".zip")) \
-            if (folder / "XML").is_dir() else []
-        pdf_files = sorted((folder / "PDF").rglob("*.pdf")) if (folder / "PDF").is_dir() else []
-        stats = Counter()
-        self._start_run(job, "weinvoice-test-data")
-        importer = Importer(self.store, self.out_dir, job.owner, job.mst, job.run_id, label="test_data")
-        report = {"folder": folder.name, "xml_total": len(xml_files), "created": 0, "merged": 0,
-                  "duplicate": 0, "errors": [], "new_tax_ids": [], "codes_applied": 0,
-                  "codes_unmatched": [], "pdf_attached": 0, "pdf_unmatched": []}
-        status = "error"
-        try:
-            total = len(xml_files) + len(pdf_files)
-            job.report("import", done=0, total=total)
-            done = 0
-            foreign = set()
-            for path in xml_files:
-                out = self._safe_import(importer, path)
-                stats[out.code.lower()] += 1
-                if out.code == "NEW":
-                    report["created"] += 1
-                elif out.code == "MERGED":
-                    report["merged"] += 1
-                elif out.code == "DUPLICATE":
-                    report["duplicate"] += 1
-                elif out.code == "FOREIGN":
-                    foreign.update(m for m in (out.nbmst, out.nmmst) if m)
-                elif out.code == "ERROR":
-                    report["errors"].append({"file": path.name, "error": out.message})
-                done += 1
-                job.report(done=done)
-            report["new_tax_ids"] = sorted(foreign - set(importer.managed))
-            codes = folder / "ma_tra_cuu.csv"
-            if codes.is_file():
-                applied, unmatched = self._apply_codes(job, importer, codes)
-                report["codes_applied"], report["codes_unmatched"] = applied, unmatched
-            for path in pdf_files:
-                out = self._safe_import(importer, path)
-                if out.code == "MERGED":
-                    report["pdf_attached"] += 1
-                elif out.code != "DUPLICATE":
-                    report["pdf_unmatched"].append(path.name)
-                done += 1
-                job.report(done=done)
-            job.report("done")
-            status = "partial" if report["errors"] else "ok"
-        finally:
-            self._end_run(job, status, stats)
-        return ("PARTIAL" if report["errors"] else "DONE"), report
-
-    @staticmethod
-    def _safe_import(importer: Importer, path: Path) -> Outcome:
-        try:
-            return importer.import_file(path.read_bytes(), path.name)
-        except Exception as e:  # noqa: BLE001
-            log.warning("TestData %s lỗi: %s", path.name, e)
-            return Outcome("ERROR", f"{type(e).__name__}: {e}"[:500])
-
-    def _apply_codes(self, job: Job, importer: Importer, path: Path) -> tuple[int, list]:
-        """ma_tra_cuu.csv: `số, ký hiệu, MST bán, mã` (dấu , hoặc ;) → mã tra cứu nhập tay của HĐ."""
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
-        applied, unmatched = 0, []
-        msts = list(importer.managed)
-        for line in csv.reader(io.StringIO(text.replace(";", ","))):
-            cells = [c.strip().strip('"') for c in line]
-            if len(cells) < 4 or not cells[0].isdigit():
-                continue
-            number, symbol, seller, code = cells[:4]
-            with self.store._tx() as cur:
-                cur.execute("""
-                    SELECT id, company_mst FROM invoices
-                     WHERE company_mst = ANY(%s) AND nbmst=%s AND khhdon=%s AND shdon=%s
-                """, (msts, seller, symbol, int(number)))
-                rows = cur.fetchall()
-                if len(rows) != 1 or not code:
-                    unmatched.append(f"{symbol}-{number}")
-                    continue
-                dtm = now_dtm()
-                cur.execute(f"""
-                    INSERT INTO {self.reqs.s}.winv_lkup_cd (owner_id, invc_id, cmpn_mst, lkup_cd, reg_id, reg_dtm)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (owner_id, invc_id) DO UPDATE SET
-                        lkup_cd = EXCLUDED.lkup_cd, mod_id = EXCLUDED.reg_id, mod_dtm = EXCLUDED.reg_dtm
-                """, (job.owner, rows[0]["id"], rows[0]["company_mst"], code[:200], ENGINE_USER, dtm))
-                applied += 1
-        return applied, unmatched
 
 
 # ---------------------------------------------------------------------------

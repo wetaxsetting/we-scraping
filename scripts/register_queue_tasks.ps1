@@ -11,7 +11,7 @@
     <Prefix> WeInvoice API     internal_api.py                  chay mai: backend WeInvoice goi de dang nhap
                                                                 thu GDT khi them MST (cong SCRAPING_INTERNAL_PORT)
     <Prefix> WeInvoice Worker  weinvoice_worker.py              chay mai: yeu cau SYNC / FETCH_XML / FETCH_PDF /
-                                                                IMPORT / TEST_DATA tu weinvoice.winv_engn_rqst
+                                                                IMPORT / MAIL_SCAN tu weinvoice.winv_engn_rqst
 
   2 task WeInvoice can .env: SCRAPING_INTERNAL_API_KEY (= WECMS_WEINVOICE_SCRAPING_API_KEY cua backend),
   WEINVOICE_SECRET_KEY (= WECMS_WEINVOICE_SECRET_KEY), WEINVOICE_STORAGE_ROOT (= WECMS_WEINVOICE_STORAGE_ROOT).

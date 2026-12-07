@@ -315,7 +315,7 @@ python -X utf8 web/invoice_job.py gdt-pdf --detail [--company MST] [--limit N] [
 python -X utf8 web/invoice_job.py related-status [--apply]  # HĐ gốc đã có HĐ thay thế/điều chỉnh (XML) mà vẫn "gốc" → Bị thay thế/Bị điều chỉnh (không gọi GDT)
 # API nội bộ cho WeInvoice backend (06/11): đăng nhập thử GDT khi user thêm MST — chạy thường trực cạnh job
 python -X utf8 web/internal_api.py    # POST /internal/gdt/login-test, X-Api-Key = SCRAPING_INTERNAL_API_KEY, mặc định 127.0.0.1:8090
-# Worker yêu cầu WeInvoice (09/11): SYNC / FETCH_XML / FETCH_PDF / IMPORT / TEST_DATA từ weinvoice.winv_engn_rqst — chạy thường trực
+# Worker yêu cầu WeInvoice (09/11): SYNC / FETCH_XML / FETCH_PDF / IMPORT / MAIL_SCAN từ weinvoice.winv_engn_rqst — chạy thường trực
 python -X utf8 web/weinvoice_worker.py [--once]   # cần WEINVOICE_STORAGE_ROOT = WECMS_WEINVOICE_STORAGE_ROOT của backend
 
 # Tải PDF cho XML có sẵn trên đĩa (không cần DB, không gọi GDT)
@@ -1139,7 +1139,9 @@ tra HĐ, rủi ro NCC, hạch toán, tờ khai đã nộp thuộc P3–P6; Partn
   (`src/main/resources/db/weinvoice/V1__winv_schema.sql`, 11 bảng) — **chưa chạy trên DB nào**.
 - **Worker yêu cầu** (09/11, `web/weinvoice_worker.py`, record `docs/issues/weinvoice-engine-request-worker-2026-11-09.md` của api):
   SYNC theo tháng (danh sách + XML, ghi `winv_sync_cvrg`), FETCH_XML / FETCH_PDF chạy ngay (mã/link nhập tay thắng mã đoán từ XML),
-  IMPORT (lô `winv_upld_*` hoặc 1 XML của 1 HĐ; NEW/MERGED/DUPLICATE/FOREIGN/PDF_PENDING/ERROR), TEST_DATA (thư mục TestData).
+  IMPORT (lô `winv_upld_*` hoặc 1 XML của 1 HĐ; NEW/MERGED/DUPLICATE/FOREIGN/PDF_PENDING/ERROR). **07/12 đã bỏ TEST_DATA** (nạp thư mục TestData — công cụ
+  nghiệm thu prototype; web/api cũng bỏ nút + `POST /test-data/load` + `WECMS_WEINVOICE_TEST_DATA_ENABLED`); HĐ đã nạp
+  trước đó vẫn mang `nguon=test_data` và được coi như HĐ tải lên.
   **25/11 SYNC đếm XML thật:** `_claim_ids` dùng SKIP LOCKED nên HĐ worker XML nền đang giữ bị bỏ qua → trước đây báo
   "Hoàn tất 38/58" dù cả 58 đã có XML (0319232069). Nay sau mỗi tháng `_wait_others` chờ task `running` của worker khác
   (tối đa 180 s) rồi `xml_outcome` đếm theo `invoice_xml` thật; `rslt_data.xml` = HĐ đã có XML, `xml_missing` theo lý do
