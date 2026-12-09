@@ -9,11 +9,11 @@ Quy tắc (09/12: khoá theo TÀI KHOẢN, không theo mật khẩu):
     (tài khoản + dấu vân tay HMAC của mật khẩu đã dùng).
   - Job / worker (`invoice_job.TokenProvider`) gặp tài khoản có dòng chặn → KHÔNG gọi Thuế, với
     BẤT KỲ mật khẩu nào (`account_block`): không tự thử `HDT_PASSWORD_<MST>` hay mật khẩu khác.
-  - Chỉ mở khi khách cập nhật mật khẩu trên WeInvoice (màn Kết nối Cục Thuế) và đăng nhập thử
-    thành công (`internal_api` POST /internal/gdt/login-test → `clear`), hoặc mở bằng tay:
+  - Chỉ mở khi khách nhập mật khẩu ở form Thêm MST / Đổi mật khẩu Cục Thuế của WeInvoice và Thuế nhận
+    (`internal_api` POST /internal/gdt/login-test → `clear`; form luôn gửi mật khẩu lên Thuế, không chặn trước),
+    hoặc mở bằng tay (MST chỉ dùng .env):
       python -X utf8 web/invoice_job.py unblock-login --username <tài khoản>   (bật lại công ty)
-  - Đăng nhập thử của khách bằng đúng mật khẩu đã bị từ chối → không gửi lại (`check`, theo vân tay);
-    mật khẩu khác thì gửi Thuế.
+  - `blocked_at` = lần Thuế từ chối GẦN NHẤT (ghi lại mỗi lần) — mốc để biết khách kết nối lại sau đó chưa.
   - Sai captcha KHÔNG chặn (thử lại với ảnh mới).
 
 Vân tay = HMAC-SHA256(khóa, tài khoản + mật khẩu). Khóa = `WEINVOICE_SECRET_KEY` (dùng chung
@@ -112,7 +112,7 @@ def record(store, username: str, company_mst: str | None, reason: str, message: 
             VALUES (%s, %s, %s, %s, %s)
             ON CONFLICT (gdt_username, pw_fingerprint) DO UPDATE SET
                 company_mst = EXCLUDED.company_mst, reason = EXCLUDED.reason,
-                message = EXCLUDED.message, updated_at = now()
+                message = EXCLUDED.message, blocked_at = now(), updated_at = now()
         """, (username, company_mst, reason, (message or "")[:500], fingerprint(username, password)))
     log.error("[%s] Thuế từ chối (%s): %s → KHOÁ đăng nhập tài khoản này tới khi khách kết nối lại "
               "thành công trên WeInvoice (hoặc unblock-login)",

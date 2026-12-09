@@ -201,10 +201,11 @@ def test_reconnect_seen_on_weinvoice_unlocks_without_login_test_clear(monkeypatc
     assert guard["cleared"][0] == "3600823561-U002" and guard["auth"] == ["cu", "moi"]
 
 
-def test_reconnect_with_the_rejected_password_stays_locked(monkeypatch, guard):
+def test_no_reconnect_on_weinvoice_stays_locked(monkeypatch, guard):
+    """Không có dòng CONNECTED kiểm sau lúc chặn (khách chưa kết nối lại ở form) → vẫn khoá, không gọi Thuế."""
     with pytest.raises(invoice_job.LoginError):
         _provider(monkeypatch, guard, BAD, env_pw=None, winv_pw="cu").get()
-    guard["connected_since"] = "cu"
+    guard["connected_since"] = None
     with pytest.raises(invoice_job.LoginError, match="Không đăng nhập"):
         _provider(monkeypatch, guard, GOOD, env_pw=None, winv_pw="cu").get()
     assert guard["cleared"] == [] and guard["auth"] == ["cu"]
@@ -291,28 +292,67 @@ def test_fingerprint_depends_on_user_and_password(monkeypatch):
     assert "p" not in a and len(a) == 64
 
 
-# --- internal API: mật khẩu đã bị từ chối thì không gửi lại ------------------
+# --- internal API: form WeInvoice là nơi duy nhất được gửi mật khẩu lên Thuế ----------
 
-def test_internal_api_refuses_known_rejected_password(monkeypatch):
+@pytest.fixture()
+def api(monkeypatch):
     import internal_api
     monkeypatch.setenv("SCRAPING_INTERNAL_API_KEY", "k-123")
-    calls, recorded = [], []
+    st = {"calls": [], "recorded": [], "cleared": [], "marked": [], "msg": [], "answer": None}
     monkeypatch.setattr(internal_api, "_guard_store", lambda: object())
-    blocked = {"reason": "locked", "message": LOCKED}
-    monkeypatch.setattr(gdt_login_guard, "check", lambda s, u, p: blocked if p == "old" else None)
-    monkeypatch.setattr(gdt_login_guard, "record", lambda s, u, m, r, msg, p: recorded.append((u, r)))
-    monkeypatch.setattr(gdt_login_guard, "clear", lambda s, u: None)
+    monkeypatch.setattr(gdt_login_guard, "check", lambda s, u, p: pytest.fail("form không được chặn trước"))
+    monkeypatch.setattr(gdt_login_guard, "record", lambda s, u, m, r, msg, p: st["recorded"].append((u, r)))
+    monkeypatch.setattr(gdt_login_guard, "clear", lambda s, u: st["cleared"].append(u))
+    monkeypatch.setattr(internal_api.weinvoice_bridge, "mark_login_failed",
+                        lambda s, m, u, msg: st["marked"].append(m))
+    monkeypatch.setattr(internal_api.weinvoice_bridge, "update_rejected_message",
+                        lambda s, m, u, msg: st["msg"].append((m, msg)))
 
     def fake_auth(username, password, max_retries=6):
-        calls.append(password)
-        return {"ok": False, "token": "", "message": WRONG_PW, "attempts": 1, "reason": "bad_credentials"}
+        st["calls"].append(password)
+        return st["answer"]
     monkeypatch.setattr(internal_api.api_client, "authenticate_auto", fake_auth)
-    c = internal_api.app.test_client()
-    hdr = {"X-Api-Key": "k-123"}
-    j = c.post("/internal/gdt/login-test", json={"mst": "3603512483", "password": "old"}, headers=hdr).get_json()
-    assert j["reason"] == "rejected" and "khóa" in j["message"] and calls == []
-    j = c.post("/internal/gdt/login-test", json={"mst": "3603512483", "password": "new"}, headers=hdr).get_json()
-    assert j["reason"] == "rejected" and calls == ["new"] and recorded == [("3603512483", "bad_credentials")]
+    client = internal_api.app.test_client()
+
+    def post(password, mst="3603379922"):
+        return client.post("/internal/gdt/login-test", json={"mst": mst, "password": password},
+                           headers={"X-Api-Key": "k-123"}).get_json()
+    st["post"] = post
+    return st
+
+
+def test_form_always_sends_password_even_if_gdt_rejected_it_before(api):
+    """09/12: khách nhập lại đúng mật khẩu đã bị Thuế trả "bị khoá" (Thuế đã mở khoá) → vẫn gửi, Thuế nhận → mở."""
+    api["answer"] = {"ok": False, "token": "", "message": LOCKED, "attempts": 1, "reason": "locked"}
+    j = api["post"]("B")
+    assert j["reason"] == "rejected" and api["calls"] == ["B"]
+    api["answer"] = {"ok": True, "token": "jwt", "message": "", "attempts": 1, "reason": "ok"}
+    j = api["post"]("B")
+    assert j["ok"] and api["calls"] == ["B", "B"] and api["cleared"] == ["3603379922"]
+
+
+def test_form_wrong_password_message_is_clear_and_does_not_lock_jobs(api):
+    api["answer"] = {"ok": False, "token": "", "message": WRONG_PW, "attempts": 1, "reason": "bad_credentials"}
+    j = api["post"]("sai")
+    assert j["reason"] == "rejected"
+    assert "kiểm tra cẩn thận lại mật khẩu" in j["message"] and "hoadondientu.gdt.gov.vn" in j["message"]
+    assert "5 lần" in j["message"] and WRONG_PW in j["message"]
+    # mật khẩu khách vừa gõ chưa được lưu → không chặn job, không đánh ERROR dòng CONNECTED
+    assert api["recorded"] == [] and api["marked"] == []
+    assert api["msg"] == [("3603379922", WRONG_PW)]          # dòng đang ERROR hiện câu mới nhất
+
+
+def test_form_locked_account_message_and_locks_jobs(api):
+    api["answer"] = {"ok": False, "token": "", "message": LOCKED, "attempts": 1, "reason": "locked"}
+    j = api["post"]("B")
+    assert "đang bị Cục Thuế khoá" in j["message"] and "mở khoá" in j["message"]
+    assert api["recorded"] == [("3603379922", "locked")] and api["marked"] == ["3603379922"]
+
+
+def test_form_captcha_trouble_is_unavailable_and_records_nothing(api):
+    api["answer"] = {"ok": False, "token": "", "message": "Thử 6 lần không được", "attempts": 6, "reason": "captcha"}
+    j = api["post"]("B")
+    assert j["reason"] == "unavailable" and api["recorded"] == [] and api["msg"] == []
 
 
 def test_removed_mst_says_so_instead_of_env_hint(monkeypatch, guard):
@@ -386,19 +426,31 @@ def test_connected_since_compares_utc_check_time(monkeypatch):
     assert weinvoice_bridge.connected_since(store, "x", None, None) is None
 
 
-def test_clear_reconnected_blocks_only_with_a_never_rejected_password(monkeypatch):
+def test_clear_reconnected_blocks_uses_latest_rejection_time():
     import weinvoice_bridge
-    monkeypatch.setenv("WEINVOICE_SECRET_KEY", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
-    monkeypatch.setattr(weinvoice_bridge, "decrypt", lambda v: v)          # "mã hoá" = rõ, cho test
-    cleared = []
-    monkeypatch.setattr(gdt_login_guard, "clear", lambda store, u: cleared.append(u))
-    fp_old = gdt_login_guard.fingerprint("a", "cu")
-    rows = [{"gdt_username": "a", "fps": [fp_old], "gdt_pw_enc": "moi"},   # kết nối lại bằng mật khẩu mới
-            {"gdt_username": "b", "fps": [gdt_login_guard.fingerprint("b", "cu")], "gdt_pw_enc": "cu"}]
-    store = _DbStore([{"ok": True}], [{"ok": True}], rows)
+    store = _DbStore([{"ok": True}], [{"ok": True}], [{"gdt_username": "a"}, {"gdt_username": "a"}])
     assert weinvoice_bridge.clear_reconnected_blocks(store) == ["a"]
-    assert cleared == ["a"]
-    assert "conn_chk_dtm >= b.dtm" in store.cur.sql[2][0]
+    sql = store.cur.sql[2][0]
+    assert "DELETE FROM gdt_login_blocks" in sql and "max(blocked_at)" in sql
+    assert "x.conn_chk_dtm >= b.dtm" in sql and "x.conn_stts = 'CONNECTED'" in sql
+
+
+def test_record_refreshes_blocked_at_on_every_rejection(monkeypatch):
+    """Mốc mở khoá so với lần Thuế từ chối GẦN NHẤT: bị từ chối lại sau khi kết nối → không tự mở lại (không vòng lặp)."""
+    monkeypatch.setattr(gdt_login_guard, "_ensure", lambda store: None)
+    monkeypatch.setenv("WEINVOICE_SECRET_KEY", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+    store = _DbStore([])
+    gdt_login_guard.record(store, "u", "m", "bad_credentials", WRONG_PW, "p")
+    assert "blocked_at = now()" in store.cur.sql[0][0].split("DO UPDATE")[1]
+
+
+def test_update_rejected_message_never_touches_connected_rows():
+    import weinvoice_bridge
+    store = _DbStore([{"ok": True}], [])
+    weinvoice_bridge.update_rejected_message(store, "3603379922", None, LOCKED)
+    sql, params = store.cur.sql[1]
+    assert "conn_stts IN ('ERROR', 'EXPIRED')" in sql and "SET conn_msg" in sql and "conn_stts =" not in sql.split("WHERE")[0]
+    assert params[0] == LOCKED and params[2:] == ("3603379922", "3603379922")
 
 
 def test_mark_blocked_connections_only_rows_checked_before_the_block():

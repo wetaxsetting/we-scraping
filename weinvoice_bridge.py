@@ -219,14 +219,15 @@ def rejected_connection(store, mst: str, gdt_username: str | None = None) -> dic
 
 
 def clear_reconnected_blocks(store) -> list:
-    """Bỏ chặn đăng nhập (`gdt_login_blocks`) của tài khoản mà khách đã kết nối lại thành công trên WeInvoice sau
-    lúc bị chặn (dòng CONNECTED, `conn_chk_dtm` ≥ lúc chặn mới nhất) bằng mật khẩu chưa từng bị Thuế từ chối.
+    """Bỏ chặn đăng nhập (`gdt_login_blocks`) của tài khoản mà khách đã kết nối lại thành công trên WeInvoice SAU lần
+    Thuế từ chối gần nhất (dòng CONNECTED, `conn_chk_dtm` ≥ `blocked_at` mới nhất của tài khoản).
 
-    Thường login-test đã xoá chặn; hàm này phủ trường hợp API nội bộ không ghi được DB, và công ty đang tắt
-    (`active=false`) nên job không tới bước đăng nhập để tự bỏ chặn. Chạy trước `sync_removed_companies` để
-    công ty được bật lại cùng lượt. Trả tài khoản đã bỏ chặn.
+    Backend chỉ ghi CONNECTED + `conn_chk_dtm` khi Thuế nhận mật khẩu khách nhập ở form, nên đây là bằng chứng kết nối
+    lại thành công. Thường login-test đã xoá chặn; hàm này phủ trường hợp API nội bộ không ghi được DB, và công ty đang
+    tắt (`active=false`) nên job không tới bước đăng nhập để tự bỏ chặn. Chạy trước `sync_removed_companies` để công ty
+    được bật lại cùng lượt. Mỗi lần Thuế từ chối lại thì `blocked_at` mới (`gdt_login_guard.record`) → không vòng lặp.
+    Trả tài khoản đã bỏ chặn.
     """
-    import gdt_login_guard
     schema = app_schema()
     with store._tx() as cur:
         if not _table_exists(cur, schema):
@@ -235,26 +236,18 @@ def clear_reconnected_blocks(store) -> list:
         if not cur.fetchone()["ok"]:
             return []
         cur.execute(f"""
-            SELECT b.gdt_username, b.fps, c.gdt_pw_enc
-              FROM (SELECT gdt_username, array_agg(pw_fingerprint) AS fps,
+            DELETE FROM gdt_login_blocks d
+             USING (SELECT gdt_username,
                            to_char(max(blocked_at) AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISS') AS dtm
                       FROM gdt_login_blocks GROUP BY gdt_username) b
-              JOIN LATERAL (SELECT x.gdt_pw_enc FROM {schema}.winv_cmpn_infm x
-                             WHERE COALESCE(x.gdt_user_id, x.cmpn_mst) = b.gdt_username
-                               AND x.conn_stts = 'CONNECTED' AND x.del_yn = 'N' AND x.gdt_pw_enc IS NOT NULL
-                               AND x.conn_chk_dtm >= b.dtm
-                             ORDER BY x.conn_chk_dtm DESC LIMIT 1) c ON true
+             WHERE d.gdt_username = b.gdt_username
+               AND EXISTS (SELECT 1 FROM {schema}.winv_cmpn_infm x
+                            WHERE COALESCE(x.gdt_user_id, x.cmpn_mst) = b.gdt_username
+                              AND x.conn_stts = 'CONNECTED' AND x.del_yn = 'N' AND x.gdt_pw_enc IS NOT NULL
+                              AND x.conn_chk_dtm >= b.dtm)
+            RETURNING d.gdt_username
         """)
-        rows = cur.fetchall()
-    done = []
-    for r in rows:
-        try:
-            pw = decrypt(r["gdt_pw_enc"])
-        except ValueError:
-            continue
-        if pw and gdt_login_guard.fingerprint(r["gdt_username"], pw) not in (r["fps"] or []):
-            gdt_login_guard.clear(store, r["gdt_username"])
-            done.append(r["gdt_username"])
+        done = sorted({r["gdt_username"] for r in cur.fetchall()})
     if done:
         log.info("WeInvoice: bỏ chặn đăng nhập %d tài khoản khách đã kết nối lại: %s", len(done), ", ".join(done))
     return done
@@ -320,6 +313,24 @@ def connected_since(store, mst: str, gdt_username: str | None, since) -> str | N
         """, (mst, gdt_username or mst, since_dtm))
         row = cur.fetchone()
     return decrypt(row["gdt_pw_enc"]) if row else None
+
+
+def update_rejected_message(store, mst: str, gdt_username: str | None, message: str) -> int:
+    """Khách đăng nhập thử ở form mà Thuế vẫn từ chối → dòng đang ERROR / EXPIRED của tài khoản đổi câu lỗi theo lần thử
+    mới nhất (vd trước báo "sai mật khẩu", nay tài khoản đã bị khoá). Không đụng dòng CONNECTED: mật khẩu đang lưu chưa bị
+    chứng minh là sai (dòng đó chỉ thành ERROR qua `mark_login_failed`)."""
+    schema = app_schema()
+    with store._tx() as cur:
+        if not _table_exists(cur, schema):
+            return 0
+        dtm = _utc_dtm()
+        cur.execute(f"""
+            UPDATE {schema}.winv_cmpn_infm
+               SET conn_msg = %s, mod_id = 'engine', mod_dtm = %s
+             WHERE cmpn_mst = %s AND COALESCE(gdt_user_id, cmpn_mst) = %s
+               AND conn_stts IN ('ERROR', 'EXPIRED') AND del_yn = 'N'
+        """, ((message or "Cục Thuế từ chối mật khẩu")[:500], dtm, mst, gdt_username or mst))
+        return cur.rowcount
 
 
 def password_for(store, mst: str, gdt_username: str | None = None) -> str | None:

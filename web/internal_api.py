@@ -2,7 +2,7 @@
 
     POST /internal/gdt/login-test   {"mst": "...", "username": "...", "password": "..."}
       → 200 {"ok": true,  "reason": "ok",          "message": "",  "attempts": n}
-      → 200 {"ok": false, "reason": "rejected",    "message": "<câu GDT trả>", ...}   sai tài khoản/mật khẩu
+      → 200 {"ok": false, "reason": "rejected",    "message": "<hướng dẫn cho khách + câu GDT>", ...}   sai mật khẩu / bị khoá
       → 200 {"ok": false, "reason": "unavailable", "message": "...", ...}             hết lượt giải captcha / lỗi mạng
       → 401 thiếu/sai X-Api-Key · 503 chưa đặt SCRAPING_INTERNAL_API_KEY · 400 thiếu trường
     POST /internal/mail/login-test  {"auth": "PASSWORD|APP_PASSWORD|OAUTH_MS", "host", "port", "tls_mode": "SSL|STARTTLS",
@@ -10,7 +10,8 @@
       → 200 {"ok": bool, "message": "...", "missing_folders": [...], "reason": "..."}   (xem mail_login_test)
     GET  /internal/health → {"ok": true}
 
-Chỉ đăng nhập thử, KHÔNG lưu gì: backend lưu MST + mật khẩu (mã hoá) khi ok=true.
+Đăng nhập thử, KHÔNG lưu mật khẩu: backend lưu MST + mật khẩu (mã hoá) khi ok=true. Engine chỉ ghi chặn đăng nhập
+(`gdt_login_blocks`: xoá khi ok, ghi khi tài khoản bị Thuế khoá) và câu lỗi của dòng ERROR (xem `_after_login_test`).
 Không bao giờ log hay trả mật khẩu / token GDT.
 
 Chạy:  python -X utf8 web/internal_api.py
@@ -118,32 +119,60 @@ def login_test():
     if not username or not password:
         return jsonify({"ok": False, "reason": "bad_request", "message": "Thiếu username / password"}), 400
 
+    # 09/12 (theo user): form Thêm MST / Đổi mật khẩu Cục Thuế của WeInvoice là NƠI DUY NHẤT được gửi mật khẩu lên Thuế
+    # và kết nối lại → khách bấm Lưu là luôn gửi (không chặn trước theo mật khẩu đã bị từ chối). Job / worker thì không
+    # bao giờ tự thử (gdt_login_guard.account_block). Thuế nhận → xoá chặn, mọi tính năng chạy lại.
     with _LOGIN_LOCK:
         store = _guard_store()
-        # Đúng mật khẩu này Thuế đã từ chối → không gửi lại (Thuế khóa tài khoản sau 5 lần sai)
-        blocked = _guard(lambda: gdt_login_guard.check(store, username, password)) if store else None
-        if blocked:
-            log.info("login-test mst=%s user=%s → chặn (mật khẩu đã bị Thuế từ chối)", mst, username)
-            return jsonify({"ok": False, "reason": "rejected", "attempts": 0,
-                            "message": ("Mật khẩu này đã bị Cục Thuế từ chối"
-                                        + (" (tài khoản đang bị khóa)" if blocked["reason"] == "locked" else "")
-                                        + f": {blocked.get('message') or ''}. Không gửi lại để tránh khóa tài khoản.")})
         try:
             result = api_client.authenticate_auto(username, password, max_retries=MAX_RETRIES)
         except Exception as exc:  # noqa: BLE001 — mọi lỗi bất ngờ → unavailable, không lộ chi tiết
             log.exception("login-test mst=%s: lỗi bất ngờ", mst or username)
             return jsonify({"ok": False, "reason": "unavailable",
                             "message": f"{type(exc).__name__}", "attempts": 0})
-        if store and result.get("ok"):
-            _guard(lambda: gdt_login_guard.clear(store, username))
-        elif store and result.get("reason") in gdt_login_guard.REASONS:
-            _guard(lambda: gdt_login_guard.record(store, username, mst or None, result["reason"],
-                                                  result.get("message") or "", password))
+        if store:
+            _after_login_test(store, mst or username, username, password, result)
     reason = classify(result)
     log.info("login-test mst=%s user=%s → %s (attempts=%s)", mst, username, reason, result.get("attempts"))
     return jsonify({"ok": reason == "ok", "reason": reason,
-                    "message": "" if reason == "ok" else (result.get("message") or ""),
+                    "message": "" if reason == "ok" else customer_message(result),
                     "attempts": result.get("attempts")})
+
+
+def customer_message(result: dict) -> str:
+    """Câu hiện trong hộp lỗi của form (backend thêm trước "Cục Thuế từ chối tài khoản của MST …:")."""
+    gdt = (result.get("message") or "").strip()
+    if result.get("reason") == "bad_credentials":
+        return ("Cục Thuế báo sai tên đăng nhập hoặc mật khẩu. Vui lòng kiểm tra cẩn thận lại mật khẩu trên "
+                "hoadondientu.gdt.gov.vn rồi nhập lại tại đây. Lưu ý: nhập sai 5 lần Cục Thuế sẽ khoá tài khoản."
+                + (f" (Cục Thuế: {gdt})" if gdt else ""))
+    if result.get("reason") == "locked":
+        return ("Tài khoản đang bị Cục Thuế khoá vì nhập sai quá số lần quy định. Vui lòng mở khoá / lấy lại mật khẩu "
+                "trên hoadondientu.gdt.gov.vn (hoặc liên hệ cơ quan thuế), rồi nhập mật khẩu đúng tại đây."
+                + (f" (Cục Thuế: {gdt})" if gdt else ""))
+    return gdt
+
+
+def _after_login_test(store, mst: str, username: str, password: str, result: dict) -> None:
+    """Ghi kết quả đăng nhập thử của khách.
+
+    - Thuế nhận → xoá mọi chặn của tài khoản (backend lưu CONNECTED + mật khẩu mới → job chạy tiếp).
+    - Tài khoản bị Thuế khoá → chặn tài khoản (job/worker dừng) + dòng CONNECTED → ERROR.
+    - Sai mật khẩu → KHÔNG chặn job: mật khẩu khách vừa gõ chưa được lưu, mật khẩu đang dùng (nếu còn CONNECTED)
+      không bị chứng minh là sai.
+    Cả hai trường hợp lỗi: dòng đang ERROR/EXPIRED đổi câu lỗi theo lần thử mới nhất (màn Kết nối hiện đúng tình trạng).
+    """
+    reason = result.get("reason")
+    if result.get("ok"):
+        _guard(lambda: gdt_login_guard.clear(store, username))
+        return
+    if reason not in gdt_login_guard.REASONS:
+        return
+    message = result.get("message") or ""
+    if reason == "locked":
+        _guard(lambda: gdt_login_guard.record(store, username, mst, reason, message, password))
+        _guard(lambda: weinvoice_bridge.mark_login_failed(store, mst, username, message))
+    _guard(lambda: weinvoice_bridge.update_rejected_message(store, mst, username, message))
 
 
 # ---------------------------------------------------------------------------

@@ -283,12 +283,11 @@ class TokenProvider:
         return token
 
     def _reconnected_since(self, blocked: dict) -> bool:
-        """Khách đã cập nhật mật khẩu trên WeInvoice và Thuế nhận (dòng CONNECTED kiểm sau lúc bị chặn),
-        bằng mật khẩu chưa từng bị từ chối → được chạy tiếp."""
+        """Khách đã nhập mật khẩu ở form WeInvoice và Thuế nhận SAU lần bị từ chối gần nhất (dòng CONNECTED,
+        `conn_chk_dtm` ≥ `blocked_at`) → được chạy tiếp, kể cả khi login-test không xoá được chặn."""
         try:
-            pw = weinvoice_bridge.connected_since(self.store, self.mst, self.company["gdt_username"],
-                                                  blocked.get("blocked_at"))
-            return bool(pw) and gdt_login_guard.check(self.store, self.company["gdt_username"], pw) is None
+            return bool(weinvoice_bridge.connected_since(self.store, self.mst, self.company["gdt_username"],
+                                                         blocked.get("blocked_at")))
         except Exception:  # noqa: BLE001 — không chắc thì giữ chặn
             log.exception("[%s] không kiểm được kết nối lại trên WeInvoice", self.mst)
             return False
