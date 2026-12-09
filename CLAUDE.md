@@ -541,11 +541,22 @@ hệ thống chỉ chạy 1 việc 1 lúc. Mô hình mới tách người sinh v
   đúng sau 1 lần sai, nhưng **mỗi lượt sau lại thử đúng mật khẩu sai đó** (`tick` + `sync-lists` + `sweep`, worker XML mỗi 15 phút).
   Sửa 10/11: `api_client.classify_login_failure` → chỉ **sai captcha** mới thử lại; sai mật khẩu / bị khóa ghi `gdt_login_blocks`
   (`gdt_login_guard.py`, mỗi mật khẩu bị từ chối 1 dòng, vân tay HMAC, không lưu mật khẩu) → mọi lượt sau dùng đúng mật khẩu đó
-  **không gọi Thuế** (`TokenProvider._login`, `internal_api` login-test). Mật khẩu mới (sửa `.env` / cập nhật trên WeInvoice) thì
-  được thử; mật khẩu lấy từ WeInvoice bị từ chối → `winv_cmpn_infm.conn_stts='ERROR'` + câu của Thuế (màn Kết nối hiện lỗi).
-  Xem / bỏ chặn: `invoice_job.py login-blocks`, `unblock-login --mst X` (bỏ chặn **và bật lại** `companies.active`). 3 tài khoản
-  trên đã chặn + `active=false` 10/11 (máy khác dùng chung DB còn chạy code cũ, chỉ tôn trọng `active`) → mở khóa/đổi mật khẩu
-  xong thì `unblock-login`. Máy nào chạy job phải cập nhật code mới, nếu không vẫn thử lại mật khẩu sai.
+  **không gọi Thuế** (`TokenProvider._login`, `internal_api` login-test).
+  **09/12 (theo user): job/worker sai mật khẩu 1 lần là khoá ngay, khoá theo TÀI KHOẢN, không theo mật khẩu** — trước đó mật khẩu
+  khác (vd `HDT_PASSWORD_<MST>` khi dòng WeInvoice đã thành ERROR) vẫn được job tự thử. Nay:
+  | Bước | Hành vi |
+  | --- | --- |
+  | Thuế từ chối 1 lần (sai mật khẩu / bị khoá; sai captcha, lỗi mạng / 5xx không tính) | ghi `gdt_login_blocks` + `winv_cmpn_infm.conn_stts='ERROR'` + câu của Thuế (mọi nguồn mật khẩu; bridge chỉ đổi dòng CONNECTED đúng tài khoản) |
+  | Mọi lượt sau (`tick`/`xml`/`sync-lists`/`sweep`/`worker --type xml`/`gdt-detail`/`main_auto`/`fetch_missing_xml`/WeInvoice SYNC, FETCH_XML) | `gdt_login_guard.account_block` → **không gọi Thuế với bất kỳ mật khẩu nào**; worker XML nghỉ 15 phút rồi kiểm lại (không gọi Thuế); yêu cầu WeInvoice FAILED "…cập nhật mật khẩu ở màn Kết nối Cục Thuế" |
+  | Dòng WeInvoice ERROR/EXPIRED của tài khoản (kể cả chặn đã bị xoá) | `resolve_password` **không lùi về `.env`** (`weinvoice_bridge.rejected_connection`); PENDING/NEED_PASSWORD (chưa từng đăng nhập) không tính |
+  | Khách cập nhật mật khẩu trên WeInvoice | backend gọi login-test: cùng mật khẩu đã bị từ chối → không gửi Thuế; mật khẩu khác → Thuế nhận → `clear` chặn → backend lưu CONNECTED → job chạy tiếp |
+  | Login-test không xoá được chặn (API nội bộ không có DB) / công ty đang `active=false` | dòng CONNECTED có `conn_chk_dtm` ≥ lúc chặn (backend chỉ ghi khi Thuế nhận mật khẩu) bằng mật khẩu chưa từng bị từ chối → tự bỏ chặn (`TokenProvider._reconnected_since`, `weinvoice_bridge.clear_reconnected_blocks` mỗi lượt `register_connected_companies`, rồi `sync_removed_companies` bật lại công ty) |
+  | Chặn cũ / do máy chạy code cũ ghi mà dòng WeInvoice còn CONNECTED (kiểm trước lúc chặn) | `mark_blocked_connections` đánh ERROR để màn Kết nối báo khách |
+  | Thuế từ chối mật khẩu cũ đúng lúc khách vừa kết nối lại bằng mật khẩu mới | đọc lại mật khẩu WeInvoice, khác cái đã thử → không ghi chặn (`_reconnected_meanwhile`) |
+  MST chỉ dùng `.env` (không có trên WeInvoice): sửa `.env` **không** tự mở — sau khi sửa / mở khóa ở Thuế chạy
+  `unblock-login --mst X`. Xem / bỏ chặn: `invoice_job.py login-blocks`, `unblock-login --mst X` (bỏ chặn **và bật lại** `companies.active`).
+  3 tài khoản 10/11 trên đã chặn + `active=false` (máy khác dùng chung DB còn chạy code cũ, chỉ tôn trọng `active`).
+  Máy nào chạy job phải cập nhật code mới, nếu không vẫn tự thử mật khẩu khác. Test: `tests/test_gdt_login_guard.py`.
 - **`hthdon=2`** (HĐ không mã, gửi qua bảng tổng hợp): export-xml **luôn trả 500**. Job vẫn lưu phần
   đầu HĐ, còn XML/PDF lấy từ mail.
 - **File Excel danh sách thiếu `hthdon`** (chỉ 17–19 cột, API JSON có 150 trường). Nên HĐ không mã (`K...`)

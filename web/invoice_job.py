@@ -167,6 +167,7 @@ def resolve_password(store, company: dict) -> tuple[str, str]:
 
     DB đứng trước: user đổi mật khẩu trên WeInvoice thì phải có hiệu lực ngay, không bị
     một dòng .env cũ đè. Không có ở đâu → LoginError, KHÔNG thử mật khẩu nào khác.
+    Dòng WeInvoice của tài khoản đang ERROR / EXPIRED (Thuế từ chối) → LoginError, không lùi về .env.
     """
     mst, username = company["company_mst"], company["gdt_username"]
     try:
@@ -175,6 +176,12 @@ def resolve_password(store, company: dict) -> tuple[str, str]:
         raise LoginError(f"Không đăng nhập: {exc}") from exc
     if password:
         return password, "weinvoice"
+    # Đã kết nối được trên WeInvoice rồi Thuế từ chối (ERROR / EXPIRED) → chờ khách cập nhật mật khẩu,
+    # KHÔNG tự thử mật khẩu .env (09/12)
+    rejected = weinvoice_bridge.rejected_connection(store, mst, username)
+    if rejected:
+        raise LoginError(f"Cục Thuế đã từ chối mật khẩu của MST {mst} ({rejected.get('conn_msg') or rejected['conn_stts']}). "
+                         f"Đã dừng lấy dữ liệu: chờ cập nhật mật khẩu ở màn Kết nối Cục Thuế của WeInvoice")
     password = gdt_password(company)
     if password:
         return password, "env"
@@ -241,20 +248,30 @@ class TokenProvider:
         if self.logins >= self.MAX_LOGINS_PER_RUN:
             raise LoginError(f"Đã đăng nhập {self.logins} lần trong lượt này, dừng để tránh lặp captcha")
         username = self.company["gdt_username"]
-        password, source = resolve_password(self.store, self.company)
-        # Mật khẩu này đã bị Thuế từ chối → không thử lại (Thuế khóa tài khoản sau 5 lần sai)
-        blocked = gdt_login_guard.check(self.store, username, password)
+        # Tài khoản đã bị Thuế từ chối (sai mật khẩu / bị khoá) → khoá cả tài khoản, với MỌI mật khẩu, tới khi
+        # khách kết nối lại thành công trên WeInvoice (login-test xoá chặn) hoặc unblock-login (09/12).
+        # Thuế khóa tài khoản sau 5 lần sai, nên job không bao giờ tự thử mật khẩu khác.
+        blocked = gdt_login_guard.account_block(self.store, username)
+        if blocked and self._reconnected_since(blocked):
+            gdt_login_guard.clear(self.store, username)
+            log.info("[%s] khách đã kết nối lại thành công trên WeInvoice sau lúc bị chặn → bỏ chặn", self.mst)
+            blocked = None
         if blocked:
             self.stats["login_blocked"] += 1
             raise LoginError(gdt_login_guard.describe(blocked))
+        password, source = resolve_password(self.store, self.company)
         self.logins += 1
         self.stats["logins"] += 1
         res = api_client.authenticate_auto(username, password)
         if not res["ok"]:
             reason = res.get("reason")
             if reason in gdt_login_guard.REASONS:
-                gdt_login_guard.record(self.store, username, self.mst, reason, res["message"], password)
-                if source == "weinvoice":
+                if source == "weinvoice" and self._reconnected_meanwhile(password):
+                    log.warning("[%s] Thuế từ chối mật khẩu cũ, nhưng khách vừa kết nối lại bằng mật khẩu mới "
+                                "→ không khoá", self.mst)
+                else:
+                    gdt_login_guard.record(self.store, username, self.mst, reason, res["message"], password)
+                    # Màn Kết nối Cục Thuế báo lỗi (chỉ dòng CONNECTED của đúng tài khoản; MST chỉ dùng .env: 0 dòng)
                     weinvoice_bridge.mark_login_failed(self.store, self.mst, username, res["message"])
             raise LoginError(f"Đăng nhập GDT thất bại sau {res['attempts']} lần: {res['message']}")
         gdt_login_guard.clear(self.store, username)
@@ -264,6 +281,26 @@ class TokenProvider:
         log.info("[%s] đăng nhập OK (captcha %d lần), token hết hạn %s",
                  self.mst, res["attempts"], expires.astimezone(VN_TZ).strftime("%d/%m %H:%M"))
         return token
+
+    def _reconnected_since(self, blocked: dict) -> bool:
+        """Khách đã cập nhật mật khẩu trên WeInvoice và Thuế nhận (dòng CONNECTED kiểm sau lúc bị chặn),
+        bằng mật khẩu chưa từng bị từ chối → được chạy tiếp."""
+        try:
+            pw = weinvoice_bridge.connected_since(self.store, self.mst, self.company["gdt_username"],
+                                                  blocked.get("blocked_at"))
+            return bool(pw) and gdt_login_guard.check(self.store, self.company["gdt_username"], pw) is None
+        except Exception:  # noqa: BLE001 — không chắc thì giữ chặn
+            log.exception("[%s] không kiểm được kết nối lại trên WeInvoice", self.mst)
+            return False
+
+    def _reconnected_meanwhile(self, tried: str) -> bool:
+        """Trong lúc đang đăng nhập (vài giây giải captcha), khách đã cập nhật mật khẩu mới trên WeInvoice và
+        đăng nhập thử thành công → mật khẩu cũ bị từ chối không được khoá lại tài khoản vừa kết nối."""
+        try:
+            current = weinvoice_bridge.password_for(self.store, self.mst, self.company["gdt_username"])
+        except Exception:  # noqa: BLE001 — không chắc thì khoá (an toàn cho tài khoản)
+            return False
+        return bool(current) and current != tried
 
 
 def call_gdt(tokens: TokenProvider, fn):
@@ -1429,7 +1466,9 @@ def cmd_login_blocks(store, args) -> int:
     for r in rows:
         print(f"{r['gdt_username']:<20} MST {r['company_mst'] or '-':<15} {r['reason']:<16} "
               f"từ {gdt_login_guard.vn_time(r['blocked_at'])}, đã chặn {r['hits']} lần | {r['message']}")
-    print("Mở chặn (sau khi đã cập nhật / mở khóa ở Thuế): unblock-login --username X | --mst X")
+    print("Job/worker không đăng nhập các tài khoản trên với BẤT KỲ mật khẩu nào. Tự mở khi khách kết nối lại "
+          "thành công trên WeInvoice; mở tay (MST chỉ dùng .env, đã sửa .env / mở khóa ở Thuế): "
+          "unblock-login --username X | --mst X")
     return 0
 
 

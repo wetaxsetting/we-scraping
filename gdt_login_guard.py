@@ -4,16 +4,17 @@ Thuế khóa tài khoản sau 5 lần nhập sai (đo 04–05/11/2026: 360082356
 5 lượt `tick` / `sync-lists` / `sweep`; 0318793907 sau 5 lượt worker XML cách nhau 15 phút).
 Trước đây mỗi lượt chạy lại thử đúng mật khẩu sai đó.
 
-Quy tắc:
+Quy tắc (09/12: khoá theo TÀI KHOẢN, không theo mật khẩu):
   - Thuế báo sai tài khoản/mật khẩu hoặc tài khoản bị khóa → ghi 1 dòng `gdt_login_blocks`
-    (tài khoản + dấu vân tay HMAC của mật khẩu đã dùng). Mỗi mật khẩu bị từ chối 1 dòng, nên 2 máy
-    giữ 2 mật khẩu khác nhau cũng không thay nhau xóa chặn.
-  - Lần sau định đăng nhập: cùng tài khoản + mật khẩu đã bị từ chối → KHÔNG gọi Thuế.
-    Mật khẩu mới (sửa `.env` / cập nhật trên WeInvoice) → chưa có trong danh sách → được thử.
-  - Đăng nhập được → xóa mọi chặn của tài khoản.
-  - Sai captcha KHÔNG chặn (thử lại với ảnh mới).
-  - Mở chặn bằng tay (vd Thuế đã mở khóa mà không đổi mật khẩu):
+    (tài khoản + dấu vân tay HMAC của mật khẩu đã dùng).
+  - Job / worker (`invoice_job.TokenProvider`) gặp tài khoản có dòng chặn → KHÔNG gọi Thuế, với
+    BẤT KỲ mật khẩu nào (`account_block`): không tự thử `HDT_PASSWORD_<MST>` hay mật khẩu khác.
+  - Chỉ mở khi khách cập nhật mật khẩu trên WeInvoice (màn Kết nối Cục Thuế) và đăng nhập thử
+    thành công (`internal_api` POST /internal/gdt/login-test → `clear`), hoặc mở bằng tay:
       python -X utf8 web/invoice_job.py unblock-login --username <tài khoản>   (bật lại công ty)
+  - Đăng nhập thử của khách bằng đúng mật khẩu đã bị từ chối → không gửi lại (`check`, theo vân tay);
+    mật khẩu khác thì gửi Thuế.
+  - Sai captcha KHÔNG chặn (thử lại với ảnh mới).
 
 Vân tay = HMAC-SHA256(khóa, tài khoản + mật khẩu). Khóa = `WEINVOICE_SECRET_KEY` (dùng chung
 giữa các máy engine), không có thì file `<INVOICE_OUTPUT_DIR>/.gdt_login_key` sinh ngẫu nhiên.
@@ -86,6 +87,20 @@ def check(store, username: str, password: str) -> dict | None:
         return cur.fetchone()
 
 
+def account_block(store, username: str) -> dict | None:
+    """Chặn của tài khoản này, bất kể mật khẩu (dòng mới nhất; đếm thêm 1 lần chặn), hoặc None.
+
+    Dùng cho job / worker: tài khoản đã bị Thuế từ chối thì không đăng nhập bằng mật khẩu nào cho tới khi
+    khách kết nối lại thành công (`clear`) hoặc `unblock-login`.
+    """
+    _ensure(store)
+    with store._tx() as cur:
+        cur.execute("""UPDATE gdt_login_blocks SET hits = hits + 1, updated_at = now()
+                        WHERE gdt_username=%s RETURNING *""", (username,))
+        rows = cur.fetchall()
+    return max(rows, key=lambda r: r["blocked_at"]) if rows else None
+
+
 def record(store, username: str, company_mst: str | None, reason: str, message: str, password: str) -> None:
     """Thuế từ chối tài khoản/mật khẩu này → chặn các lần sau dùng đúng mật khẩu đó."""
     if reason not in REASONS:
@@ -99,7 +114,8 @@ def record(store, username: str, company_mst: str | None, reason: str, message: 
                 company_mst = EXCLUDED.company_mst, reason = EXCLUDED.reason,
                 message = EXCLUDED.message, updated_at = now()
         """, (username, company_mst, reason, (message or "")[:500], fingerprint(username, password)))
-    log.error("[%s] Thuế từ chối (%s): %s → DỪNG đăng nhập tài khoản này tới khi cập nhật mật khẩu",
+    log.error("[%s] Thuế từ chối (%s): %s → KHOÁ đăng nhập tài khoản này tới khi khách kết nối lại "
+              "thành công trên WeInvoice (hoặc unblock-login)",
               username, reason, message)
 
 
@@ -146,4 +162,5 @@ def describe(row: dict) -> str:
     what = "tài khoản bị Thuế khóa" if row["reason"] == "locked" else "Thuế báo sai tên đăng nhập/mật khẩu"
     when = vn_time(row.get("blocked_at"))
     return (f"Không đăng nhập: {what} lúc {when} ({row.get('message') or ''}). "
-            "Cập nhật mật khẩu (trên WeInvoice, hoặc HDT_PASSWORD_<MST> trong .env) để thử lại")
+            "Đã dừng lấy dữ liệu tài khoản này: cập nhật mật khẩu ở màn Kết nối Cục Thuế của WeInvoice, "
+            "kết nối thành công thì tự chạy tiếp")

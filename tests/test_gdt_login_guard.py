@@ -102,28 +102,47 @@ class _Store:
 
 @pytest.fixture()
 def guard(monkeypatch):
-    state = {"blocks": {}, "recorded": [], "cleared": [], "marked": [], "auth": []}
+    state = {"blocks": {}, "recorded": [], "cleared": [], "marked": [], "auth": [],
+             "rejected_row": None, "connected_since": None, "winv_now": None}
 
     def check(store, username, password):
-        b = state["blocks"].get(username)
-        return b if b and b["pw"] == password else None
+        return next((b for b in state["blocks"].get(username, []) if b["pw"] == password), None)
+
+    def account_block(store, username):
+        rows = state["blocks"].get(username, [])
+        return max(rows, key=lambda b: b["blocked_at"]) if rows else None
 
     def record(store, username, mst, reason, message, password):
         state["recorded"].append((username, mst, reason))
-        state["blocks"][username] = {"pw": password, "reason": reason, "message": message,
-                                     "blocked_at": datetime(2026, 11, 10, 9, 0)}
+        state["blocks"].setdefault(username, []).append(
+            {"pw": password, "reason": reason, "message": message, "blocked_at": datetime(2026, 11, 10, 9, 0)})
+
+    def clear(store, u):
+        state["cleared"].append(u)
+        state["blocks"].pop(u, None)
 
     monkeypatch.setattr(gdt_login_guard, "check", check)
+    monkeypatch.setattr(gdt_login_guard, "account_block", account_block)
     monkeypatch.setattr(gdt_login_guard, "record", record)
-    monkeypatch.setattr(gdt_login_guard, "clear", lambda store, u: state["cleared"].append(u))
+    monkeypatch.setattr(gdt_login_guard, "clear", clear)
     monkeypatch.setattr(invoice_job.weinvoice_bridge, "mark_login_failed",
                         lambda store, mst, u, msg: state["marked"].append(mst))
+    monkeypatch.setattr(invoice_job.weinvoice_bridge, "rejected_connection",
+                        lambda store, mst, u: state["rejected_row"])
+    monkeypatch.setattr(invoice_job.weinvoice_bridge, "connected_since",
+                        lambda store, mst, u, since: state["connected_since"])
     return state
 
 
 def _provider(monkeypatch, state, answer, env_pw="pw1", winv_pw=None):
     monkeypatch.setattr(invoice_job, "gdt_password", lambda company: env_pw or "")
-    monkeypatch.setattr(invoice_job.weinvoice_bridge, "password_for", lambda store, mst, u: winv_pw)
+    calls = {"n": 0}
+
+    def password_for(store, mst, u):
+        # lần đọc thứ 2 trong cùng lượt = đọc lại sau khi Thuế từ chối (_reconnected_meanwhile)
+        calls["n"] += 1
+        return state["winv_now"] if calls["n"] > 1 and state["winv_now"] else winv_pw
+    monkeypatch.setattr(invoice_job.weinvoice_bridge, "password_for", password_for)
 
     def fake_auto(username, password, max_retries=6):
         state["auth"].append(password)
@@ -144,16 +163,67 @@ def test_wrong_password_blocks_next_runs_without_calling_gdt(monkeypatch, guard)
         with pytest.raises(invoice_job.LoginError, match="Không đăng nhập"):
             _provider(monkeypatch, guard, bad).get()
     assert guard["auth"] == ["pw1"]
-    assert guard["marked"] == []          # mật khẩu từ .env → không đụng trạng thái WeInvoice
+    # màn Kết nối Cục Thuế được báo lỗi (bridge chỉ đổi dòng CONNECTED của đúng tài khoản; .env-only: 0 dòng)
+    assert guard["marked"] == ["3600823561"]
 
 
-def test_updated_password_is_tried_again(monkeypatch, guard):
-    bad = {"ok": False, "message": WRONG_PW, "attempts": 1, "reason": "bad_credentials"}
+BAD = {"ok": False, "message": WRONG_PW, "attempts": 1, "reason": "bad_credentials"}
+GOOD = {"ok": True, "token": "jwt", "message": "", "attempts": 1, "reason": "ok"}
+
+
+def test_locked_account_never_tries_another_password_on_its_own(monkeypatch, guard):
+    """09/12: khoá theo tài khoản — mật khẩu .env mới / mật khẩu khác cũng không được job tự thử."""
     with pytest.raises(invoice_job.LoginError):
-        _provider(monkeypatch, guard, bad).get()
-    good = {"ok": True, "token": "jwt", "message": "", "attempts": 1, "reason": "ok"}
-    assert _provider(monkeypatch, guard, good, env_pw="pw2").get() == "jwt"
-    assert guard["auth"] == ["pw1", "pw2"] and guard["cleared"] == ["3600823561-U002"]
+        _provider(monkeypatch, guard, BAD).get()
+    for pw in ("pw2", "pw3"):
+        with pytest.raises(invoice_job.LoginError, match="Kết nối Cục Thuế"):
+            _provider(monkeypatch, guard, GOOD, env_pw=pw).get()
+    assert guard["auth"] == ["pw1"]
+
+
+def test_customer_reconnect_unlocks(monkeypatch, guard):
+    """Khách cập nhật mật khẩu trên WeInvoice, login-test thành công (`clear`) → job chạy tiếp."""
+    with pytest.raises(invoice_job.LoginError):
+        _provider(monkeypatch, guard, BAD, env_pw=None, winv_pw="cu").get()
+    gdt_login_guard.clear(None, "3600823561-U002")        # internal_api login-test OK
+    assert _provider(monkeypatch, guard, GOOD, env_pw=None, winv_pw="moi").get() == "jwt"
+    assert guard["auth"] == ["cu", "moi"]
+
+
+def test_reconnect_seen_on_weinvoice_unlocks_without_login_test_clear(monkeypatch, guard):
+    """Login-test không xoá được chặn (API nội bộ không có DB): dòng CONNECTED kiểm sau lúc chặn, bằng mật khẩu
+    chưa từng bị từ chối → job tự bỏ chặn."""
+    with pytest.raises(invoice_job.LoginError):
+        _provider(monkeypatch, guard, BAD, env_pw=None, winv_pw="cu").get()
+    guard["connected_since"] = "moi"
+    assert _provider(monkeypatch, guard, GOOD, env_pw=None, winv_pw="moi").get() == "jwt"
+    # bỏ chặn trước khi gọi Thuế (rồi xoá chặn lần nữa sau khi đăng nhập OK, như mọi lần đăng nhập thành công)
+    assert guard["cleared"][0] == "3600823561-U002" and guard["auth"] == ["cu", "moi"]
+
+
+def test_reconnect_with_the_rejected_password_stays_locked(monkeypatch, guard):
+    with pytest.raises(invoice_job.LoginError):
+        _provider(monkeypatch, guard, BAD, env_pw=None, winv_pw="cu").get()
+    guard["connected_since"] = "cu"
+    with pytest.raises(invoice_job.LoginError, match="Không đăng nhập"):
+        _provider(monkeypatch, guard, GOOD, env_pw=None, winv_pw="cu").get()
+    assert guard["cleared"] == [] and guard["auth"] == ["cu"]
+
+
+def test_rejected_weinvoice_connection_does_not_fall_back_to_env(monkeypatch, guard):
+    """Dòng WeInvoice đang ERROR (chặn đã bị xoá tay / ở máy khác) → vẫn chờ khách, không thử HDT_PASSWORD_<MST>."""
+    guard["rejected_row"] = {"conn_stts": "ERROR", "conn_msg": WRONG_PW}
+    with pytest.raises(invoice_job.LoginError, match="chờ cập nhật mật khẩu"):
+        _provider(monkeypatch, guard, GOOD, env_pw="env", winv_pw=None).get()
+    assert guard["auth"] == []
+
+
+def test_password_changed_during_login_does_not_lock_new_connection(monkeypatch, guard):
+    """Thuế từ chối mật khẩu cũ đúng lúc khách vừa kết nối lại bằng mật khẩu mới → không khoá, không đánh ERROR."""
+    guard["winv_now"] = "moi"
+    with pytest.raises(invoice_job.LoginError):
+        _provider(monkeypatch, guard, BAD, env_pw=None, winv_pw="cu").get()
+    assert guard["recorded"] == [] and guard["marked"] == []
 
 
 def test_captcha_failure_does_not_block(monkeypatch, guard):
@@ -254,3 +324,95 @@ def test_removed_mst_says_so_instead_of_env_hint(monkeypatch, guard):
         tp.get()
     assert "HDT_PASSWORD" not in str(exc.value)
     assert guard["auth"] == []
+
+
+# --- hàm DB (con trỏ giả, không chạm DB thật) --------------------------------
+
+class _Cur:
+    def __init__(self, results):
+        self.results = list(results)      # mỗi execute lấy 1 phần tử: list dòng
+        self.sql = []
+        self._rows = []
+        self.rowcount = 0
+
+    def execute(self, sql, params=None):
+        self.sql.append((sql, params))
+        self._rows = self.results.pop(0) if self.results else []
+        self.rowcount = len(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return self._rows
+
+
+class _DbStore:
+    def __init__(self, *results):
+        self.cur = _Cur(results)
+
+    def _tx(self):
+        import contextlib
+        return contextlib.nullcontext(self.cur)
+
+
+def test_account_block_ignores_password_and_returns_latest(monkeypatch):
+    monkeypatch.setattr(gdt_login_guard, "_ensure", lambda store: None)
+    old = {"blocked_at": datetime(2026, 11, 10, 9, 0), "reason": "bad_credentials"}
+    new = {"blocked_at": datetime(2026, 12, 1, 9, 0), "reason": "locked"}
+    store = _DbStore([old, new])
+    assert gdt_login_guard.account_block(store, "u") is new
+    sql, params = store.cur.sql[0]
+    assert params == ("u",) and "pw_fingerprint" not in sql
+    assert gdt_login_guard.account_block(_DbStore([]), "u") is None
+
+
+def test_describe_points_customer_to_weinvoice():
+    text = gdt_login_guard.describe({"reason": "locked", "message": LOCKED,
+                                     "blocked_at": datetime(2026, 12, 1, 2, 0)})
+    assert "Kết nối Cục Thuế" in text and "HDT_PASSWORD" not in text
+
+
+def test_connected_since_compares_utc_check_time(monkeypatch):
+    import weinvoice_bridge
+    from datetime import timedelta, timezone
+    monkeypatch.setattr(weinvoice_bridge, "decrypt", lambda v: "plain-" + v)
+    store = _DbStore([{"ok": True}], [{"gdt_pw_enc": "enc"}])
+    since = datetime(2026, 12, 1, 9, 0, 5, tzinfo=timezone(timedelta(hours=7)))
+    assert weinvoice_bridge.connected_since(store, "3600823561", "3600823561-U002", since) == "plain-enc"
+    sql, params = store.cur.sql[1]
+    assert "conn_chk_dtm >=" in sql and "CONNECTED" in sql
+    assert params == ("3600823561", "3600823561-U002", "20261201020005")
+    assert weinvoice_bridge.connected_since(store, "x", None, None) is None
+
+
+def test_clear_reconnected_blocks_only_with_a_never_rejected_password(monkeypatch):
+    import weinvoice_bridge
+    monkeypatch.setenv("WEINVOICE_SECRET_KEY", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+    monkeypatch.setattr(weinvoice_bridge, "decrypt", lambda v: v)          # "mã hoá" = rõ, cho test
+    cleared = []
+    monkeypatch.setattr(gdt_login_guard, "clear", lambda store, u: cleared.append(u))
+    fp_old = gdt_login_guard.fingerprint("a", "cu")
+    rows = [{"gdt_username": "a", "fps": [fp_old], "gdt_pw_enc": "moi"},   # kết nối lại bằng mật khẩu mới
+            {"gdt_username": "b", "fps": [gdt_login_guard.fingerprint("b", "cu")], "gdt_pw_enc": "cu"}]
+    store = _DbStore([{"ok": True}], [{"ok": True}], rows)
+    assert weinvoice_bridge.clear_reconnected_blocks(store) == ["a"]
+    assert cleared == ["a"]
+    assert "conn_chk_dtm >= b.dtm" in store.cur.sql[2][0]
+
+
+def test_mark_blocked_connections_only_rows_checked_before_the_block():
+    import weinvoice_bridge
+    store = _DbStore([{"ok": True}], [{"ok": True}], [{"cmpn_mst": "3600823561"}])
+    assert weinvoice_bridge.mark_blocked_connections(store) == ["3600823561"]
+    sql = store.cur.sql[2][0]
+    assert "conn_stts = 'ERROR'" in sql and "COALESCE(c.conn_chk_dtm, c.reg_dtm, '') < b.dtm" in sql
+
+
+def test_rejected_connection_ignores_never_connected_rows():
+    import weinvoice_bridge
+    store = _DbStore([{"ok": True}], [{"conn_stts": "ERROR", "conn_msg": WRONG_PW}])
+    assert weinvoice_bridge.rejected_connection(store, "3600823561", "3600823561-U002")["conn_stts"] == "ERROR"
+    sql, params = store.cur.sql[1]
+    assert "('ERROR', 'EXPIRED')" in sql and "PENDING" not in sql and "NEED_PASSWORD" not in sql
+    assert params == {"mst": "3600823561", "u": "3600823561-U002"}
