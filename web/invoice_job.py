@@ -863,6 +863,22 @@ def _companies(store, only: str | None) -> list:
     return companies
 
 
+def _without_blocked(store, companies: list, what: str = "phần GDT") -> list:
+    """Bỏ các MST có tài khoản Thuế đang bị chặn đăng nhập (Thuế đã từ chối 1 lần): không nhận việc GDT, không ghi lỗi
+    lặp lại mỗi lượt — chỉ 1 dòng tóm tắt. Chặn mở khi khách kết nối lại thành công ở form WeInvoice (login-test xoá
+    chặn, hoặc `register_connected_companies` → `clear_reconnected_blocks` lúc lấy danh sách công ty)."""
+    try:
+        blocked = gdt_login_guard.blocked_companies(store)
+    except Exception:  # noqa: BLE001 — không đọc được thì để TokenProvider tự chặn từng công ty
+        log.exception("Không đọc được danh sách chặn đăng nhập GDT")
+        return companies
+    skipped = [c["company_mst"] for c in companies if c["company_mst"] in blocked]
+    if skipped:
+        log.info("Bỏ qua %s của %d MST bị chặn đăng nhập Thuế (chờ khách cập nhật mật khẩu trên WeInvoice): %s",
+                 what, len(skipped), ", ".join(skipped))
+    return [c for c in companies if c["company_mst"] not in blocked]
+
+
 def run_sweep(store, companies, month: str | None) -> bool:
     """Quét lại toàn bộ 1 tháng (mặc định tháng trước) để bắt HĐ lên GDT muộn."""
     first, last = job_policy.month_bounds(month, today_vn())
@@ -1073,7 +1089,7 @@ def cmd_xml(store, args) -> int:
         return 0
     try:
         _prepare_queues(store)
-        companies = _companies(store, args.company)
+        companies = _without_blocked(store, _companies(store, args.company))
         run_id = store.start_run("xml")
         per_company, ok = {}, False
         try:
@@ -1104,7 +1120,8 @@ def cmd_tick(store, args) -> int:
         per_company = {}
         try:
             # 1. GDT: danh sách + XML  (= lệnh `xml`)
-            per_company, gdt_ok = run_xml_step(store, companies, run_id, out_dir, args.xml_limit)
+            per_company, gdt_ok = run_xml_step(store, _without_blocked(store, companies), run_id, out_dir,
+                                               args.xml_limit)
             if not gdt_ok:
                 overall = "partial"
             # 2. Mail: XML cho HĐ Thuế không có XML + PDF đính kèm (trước bước PDF → đỡ gọi site NCC)
@@ -1114,7 +1131,7 @@ def cmd_tick(store, args) -> int:
             # 3. PDF từ site tra cứu của NCC  (= lệnh `pdf`)
             for company in companies:
                 mst = company["company_mst"]
-                stats = per_company[mst]
+                stats = per_company.setdefault(mst, Counter())   # MST bị chặn GDT vẫn lấy PDF từ NCC
                 store.begin_run_company(run_id, mst)
                 process_pdf(store, company, run_id, args.pdf_limit, stats, out_dir)
                 all_stats[mst] = dict(stats)
@@ -1147,7 +1164,7 @@ def cmd_sync_lists(store, args) -> int:
         log.info("sync-lists khác đang chạy → thoát")
         return 0
     try:
-        companies = _companies(store, args.company)
+        companies = _without_blocked(store, _companies(store, args.company))
         today = today_vn()
         if today.day in job_policy.SWEEP_DAYS and not store.last_ok_run("sweep", today):
             log.info("Hôm nay ngày %d → quét lại tháng trước", today.day)
@@ -1233,6 +1250,7 @@ WORKER_PER_COMPANY = 20     # mỗi công ty tối đa bấy nhiêu HĐ mỗi m�
 WORKER_BATCH = 200          # tổng HĐ mỗi mẻ
 WORKER_IDLE_SECONDS = 60    # hộp chờ rỗng → ngủ chừng này rồi xem lại
 COOLDOWN_MINUTES = 15       # công ty không đăng nhập được / GDT lỗi liên tiếp → nghỉ
+BLOCK_CHECK_SECONDS = 60    # worker XML đọc lại danh sách MST bị chặn đăng nhập (chỉ đọc DB)
 DEFER_MINUTES = 10          # site NCC đang ngắt mạch → hẹn task lại sau
 DB_RETRY_FIRST = 5          # mất kết nối DB → chờ chừng này giây rồi nối lại, mỗi lần trượt gấp đôi
 DB_RETRY_MAX = 300          # ... tối đa chừng này giây giữa 2 lần thử
@@ -1265,6 +1283,25 @@ def wait_for_db(store, *, first: float = DB_RETRY_FIRST, max_wait: float = DB_RE
         return tries
 
 
+def _refresh_blocked(store, before: set) -> set:
+    """MST bị chặn đăng nhập Thuế (sau khi tự bỏ chặn MST khách đã kết nối lại trên WeInvoice). Ghi log khi đổi."""
+    try:
+        weinvoice_bridge.clear_reconnected_blocks(store)
+    except Exception:  # noqa: BLE001
+        log.exception("WeInvoice: không kiểm được MST đã kết nối lại")
+    try:
+        rows = gdt_login_guard.blocked_companies(store)
+    except Exception:  # noqa: BLE001 — giữ danh sách cũ
+        log.exception("Không đọc được danh sách chặn đăng nhập GDT")
+        return before
+    now = set(rows)
+    for mst in sorted(now - before):
+        log.warning("[%s] %s → worker XML không nhận việc của MST này", mst, gdt_login_guard.describe(rows[mst]))
+    for mst in sorted(before - now):
+        log.info("[%s] đã bỏ chặn đăng nhập (khách kết nối lại / unblock-login) → worker XML chạy tiếp", mst)
+    return now
+
+
 def run_worker(store, task_type: str, out_dir: Path, *, per_company: int = WORKER_PER_COMPANY,
                batch: int = WORKER_BATCH, idle: float = WORKER_IDLE_SECONDS, once: bool = False,
                stop=lambda: False) -> int:
@@ -1275,6 +1312,8 @@ def run_worker(store, task_type: str, out_dir: Path, *, per_company: int = WORKE
     """
     run = _WorkerRun(store, f"worker-{task_type}")
     cooldown: dict = {}         # MST → time.monotonic() hết nghỉ
+    blocked: set = set()        # MST bị chặn đăng nhập Thuế: worker XML không nhận việc (14/12)
+    blocked_checked = 0.0
     claimed: list = []
     last_input_sig: tuple = ()  # hộp chờ file tay (FPT JSON / M-Invoice PDF) đã requeue lần trước
     log_month = f"{today_vn():%Y-%m}"
@@ -1292,7 +1331,11 @@ def run_worker(store, task_type: str, out_dir: Path, *, per_company: int = WORKE
             now = time.monotonic()
             for m in [m for m, until in cooldown.items() if until <= now]:
                 del cooldown[m]
-            claimed = store.claim_round_robin(task_type, per_company, batch, exclude_msts=list(cooldown))
+            if task_type == "xml" and now - blocked_checked >= BLOCK_CHECK_SECONDS:
+                blocked_checked = now
+                blocked = _refresh_blocked(store, blocked)
+            claimed = store.claim_round_robin(task_type, per_company, batch,
+                                              exclude_msts=list(set(cooldown) | blocked))
             if not claimed:
                 run.close()
                 # Hộp chờ rỗng nhưng có file script vừa thả vào (FPT JSON, M-Invoice PDF) → requeue
@@ -1335,6 +1378,7 @@ def run_worker(store, task_type: str, out_dir: Path, *, per_company: int = WORKE
                     except LoginError as e:
                         stats["login_error"] = str(e)
                         cooldown[mst] = time.monotonic() + COOLDOWN_MINUTES * 60
+                        blocked_checked = 0.0           # vừa bị chặn → vòng sau loại MST khỏi hộp chờ, không lặp lỗi
                         log.error("[%s] %s → nghỉ %d phút", mst, e, COOLDOWN_MINUTES)
                     if breaker.open:
                         stats["stopped_early"] = 1
@@ -1404,7 +1448,7 @@ def cmd_sweep(store, args) -> int:
         log.info("Đang có lượt chạy khác → thoát")
         return 0
     try:
-        return 0 if run_sweep(store, _companies(store, args.company), args.month) else 1
+        return 0 if run_sweep(store, _without_blocked(store, _companies(store, args.company)), args.month) else 1
     finally:
         store.unlock()
 
@@ -1559,7 +1603,7 @@ def cmd_gdt_detail(store, args) -> int:
     """
     rows = store.gdt_detail_candidates(args.company, args.limit, redo=args.redo)
     out_dir = output_dir()
-    companies = {c["company_mst"]: c for c in store.active_companies()}
+    companies = {c["company_mst"]: c for c in _without_blocked(store, store.active_companies(), "chi tiết GDT")}
     stats = Counter()
     run_id = store.start_run("gdt-detail")
     by_company: dict[str, list] = {}

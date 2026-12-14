@@ -101,6 +101,22 @@ def account_block(store, username: str) -> dict | None:
     return max(rows, key=lambda r: r["blocked_at"]) if rows else None
 
 
+def blocked_companies(store) -> dict:
+    """MST công ty (bảng `companies`) có tài khoản Thuế đang bị chặn → dòng chặn mới nhất. Chỉ đọc, không đếm `hits`.
+
+    Job / worker dùng để KHÔNG nhận việc GDT của các MST này (14/12): trước đó worker XML cứ 15 phút lại nhận task,
+    thấy chặn, ghi ERROR rồi nhả ra — không gọi Thuế nhưng nhìn log như đang thử lại.
+    """
+    _ensure(store)
+    with store._tx() as cur:
+        cur.execute("""
+            SELECT DISTINCT ON (c.company_mst) c.company_mst, b.*
+              FROM companies c JOIN gdt_login_blocks b ON b.gdt_username = c.gdt_username
+             ORDER BY c.company_mst, b.blocked_at DESC
+        """)
+        return {r["company_mst"]: r for r in cur.fetchall()}
+
+
 def record(store, username: str, company_mst: str | None, reason: str, message: str, password: str) -> None:
     """Thuế từ chối tài khoản/mật khẩu này → chặn các lần sau dùng đúng mật khẩu đó."""
     if reason not in REASONS:

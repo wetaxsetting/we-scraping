@@ -431,3 +431,51 @@ def test_idle_pdf_worker_requeues_new_drop_files(tmp_path, monkeypatch):
     invoice_job.run_worker(store, "pdf", tmp_path, idle=0, stop=stop)
     assert ("no_source", {"task_type": "pdf", "mst_tcgp": "0104128565",
                           "error_kind": "no_portal"}) in store.requeues
+
+
+# ---------------------------------------------------------------------------
+# MST bị chặn đăng nhập Thuế: không nhận việc GDT, không lặp lỗi mỗi 15 phút (14/12)
+# ---------------------------------------------------------------------------
+
+def _block_rows(*msts):
+    return {m: {"company_mst": m, "gdt_username": m, "reason": "locked", "message": "Tài khoản đã bị khoá",
+                "blocked_at": invoice_job.datetime(2026, 12, 3, 15, 0, tzinfo=invoice_job.timezone.utc)}
+            for m in msts}
+
+
+def test_worker_xml_never_claims_tasks_of_a_blocked_mst(xml_seen, tmp_path, monkeypatch):
+    monkeypatch.setattr(invoice_job.gdt_login_guard, "blocked_companies", lambda store: _block_rows(A))
+    monkeypatch.setattr(invoice_job.weinvoice_bridge, "clear_reconnected_blocks", lambda store: [])
+    store = _WorkerStore([[_task(B, 3)]])
+    invoice_job.run_worker(store, "xml", tmp_path, once=True)
+    assert store.claims[0][3] == [A]                    # loại A ngay ở bước nhận việc
+    assert xml_seen == [(B, 3, 1)] and store.released == []
+
+
+def test_worker_pdf_still_takes_blocked_mst(tmp_path, monkeypatch):
+    """PDF lấy từ cổng NCC / mail, không cần Thuế → MST bị chặn vẫn chạy."""
+    monkeypatch.setattr(invoice_job.gdt_login_guard, "blocked_companies",
+                        lambda store: pytest.fail("worker PDF không đọc chặn GDT"))
+    store = _WorkerStore([])
+    invoice_job.run_worker(store, "pdf", tmp_path, once=True)
+    assert store.claims[0][3] == []
+
+
+def test_refresh_blocked_logs_only_on_change(monkeypatch, caplog):
+    rows = {"v": _block_rows(A)}
+    monkeypatch.setattr(invoice_job.gdt_login_guard, "blocked_companies", lambda store: rows["v"])
+    monkeypatch.setattr(invoice_job.weinvoice_bridge, "clear_reconnected_blocks", lambda store: [])
+    with caplog.at_level("INFO"):
+        s = invoice_job._refresh_blocked(object(), set())
+        s = invoice_job._refresh_blocked(object(), s)         # không đổi → không ghi gì
+        rows["v"] = {}
+        s = invoice_job._refresh_blocked(object(), s)
+    msgs = [r.getMessage() for r in caplog.records]
+    assert s == set() and len(msgs) == 2
+    assert "worker XML không nhận việc" in msgs[0] and "chạy tiếp" in msgs[1]
+
+
+def test_gdt_commands_skip_blocked_msts(monkeypatch):
+    monkeypatch.setattr(invoice_job.gdt_login_guard, "blocked_companies", lambda store: _block_rows(A))
+    companies = [{"company_mst": A, "gdt_username": A}, {"company_mst": B, "gdt_username": B}]
+    assert invoice_job._without_blocked(object(), companies) == [companies[1]]
