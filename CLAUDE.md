@@ -533,6 +533,11 @@ hệ thống chỉ chạy 1 việc 1 lúc. Mô hình mới tách người sinh v
   (trước đó code coi 401 này là hết phiên và đăng nhập lại; đã sửa bằng `_is_wrong_captcha`). Mỗi trang JSON (50 HĐ) cần
   1 captcha mới; xuất Excel thì 1 captcha cho cả khoảng ngày (0318793907 tháng 10: bán MTT 62.943 HĐ, mua MTT 111 HĐ).
   export-xml của HĐ MTT có cần captcha không: chưa kiểm thật.
+  **Từ ~02:00 11/12/2026 GDT bắt captcha cả `/query/`** (danh sách + xuất Excel HĐ có mã / không mã, bán + mua): thiếu →
+  500 "Required request parameter 'ckey'…". 11–14/12 mọi công ty lỗi 4 loại `ban`/`ban-khma`/`mua`/`mua-khma` mỗi lượt
+  (`sync_errors` 4/công ty, mốc `sync_cursors` đứng ở 11/12 — lượt sau lấy bù), chỉ MTT chạy. Sửa 14/12:
+  `api_client._list_needs_captcha` → mọi request danh sách gửi `ckey`+`cvalue` (1 captcha/loại/khoảng ngày). export-xml
+  không cần (675 task XML xong 11–14/12, không lỗi `ckey`).
 - Khoảng tìm kiếm ≤ 30 ngày **và** ≤ 1 tháng lịch (31/01→01/03 bị từ chối dù chỉ 30 ngày).
 - **`tdlap` là giờ UTC.** Luôn đổi qua `api_client.tdlap_vn()`, nếu không HĐ ngày 1 sẽ bị xếp nhầm sang tháng trước.
 - Username đăng nhập (vd `1201496252-U002`) có thể khác MST: DB tách `company_mst` và `gdt_username`.

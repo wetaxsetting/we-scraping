@@ -225,7 +225,7 @@ def _capture(monkeypatch, content=XLSX):
         seen.update(url=url, headers=headers, params=params)
         return _Resp(200, content)
     monkeypatch.setattr(api_client._gdt_session, "get", fake_get)
-    monkeypatch.setattr(api_client, "sco_captcha", lambda: dict(SCO_CAPTCHA))   # sco-query bắt captcha (10/2026)
+    monkeypatch.setattr(api_client, "sco_captcha", lambda: dict(SCO_CAPTCHA))   # danh sách bắt captcha (sco 10/2026, query 11/12)
     return seen
 
 
@@ -233,11 +233,12 @@ def _capture(monkeypatch, content=XLSX):
 PORTAL_URLS = {
     ("ban", "2026-09-21", "2026-10-20"):
         "https://hoadondientu.gdt.gov.vn/api/query/invoices/export-excel?sort=tdlap:desc"
-        "&search=tdlap=ge=21/09/2026T00:00:00;tdlap=le=20/10/2026T23:59:59",
+        "&search=tdlap=ge=21/09/2026T00:00:00;tdlap=le=20/10/2026T23:59:59"
+        "&ckey=k1&cvalue=AB12C",                      # từ 11/12/2026 cả /query/ bắt captcha
     ("mua", "2026-09-21", "2026-10-20"):
         "https://hoadondientu.gdt.gov.vn/api/query/invoices/export-excel-sold?sort=tdlap:desc"
         "&search=tdlap=ge=21/09/2026T00:00:00;tdlap=le=20/10/2026T23:59:59;ttxly==5%20%20%20%20"
-        "&type=purchase",
+        "&type=purchase&ckey=k1&cvalue=AB12C",
     ("mua-mtt", "2026-08-01", "2026-08-31"):
         "https://hoadondientu.gdt.gov.vn/api/sco-query/invoices/export-excel-sold?sort=tdlap:desc"
         "&search=tdlap=ge=01/08/2026T00:00:00;tdlap=le=31/08/2026T23:59:59;ttxly==8%20%20%20%20"
@@ -266,7 +267,7 @@ def test_export_url_for_types_without_portal_sample(monkeypatch, sub_type, path,
     assert seen["url"] == api_client.API_BASE + path
     assert seen["params"]["search"].endswith(f";ttxly=={ttxly}    " if ttxly else "T23:59:59")
     assert seen["params"].get("type") == ("purchase" if sub_type.startswith("mua") else None)
-    assert ("ckey" in seen["params"]) == path.startswith("/sco-query")
+    assert seen["params"]["ckey"] == "k1"           # mọi loại đều kèm captcha từ 11/12/2026
 
 
 @pytest.mark.parametrize("resp, kind", [
@@ -281,6 +282,7 @@ def test_export_url_for_types_without_portal_sample(monkeypatch, sub_type, path,
 def test_export_classifies_errors(monkeypatch, resp, kind):
     calls = []
     monkeypatch.setattr(api_client._gdt_session, "get", lambda *a, **k: calls.append(1) or resp)
+    monkeypatch.setattr(api_client, "sco_captcha", lambda: dict(SCO_CAPTCHA))
     monkeypatch.setattr(api_client.time, "sleep", lambda s: None)
     with pytest.raises(api_client.GDTError) as ei:
         api_client.export_invoice_list("tok", "mua", "2026-09-21", "2026-10-20")
@@ -295,6 +297,7 @@ def test_export_timeout_is_network_and_retried(monkeypatch):
         calls.append(1)
         raise requests.exceptions.Timeout()
     monkeypatch.setattr(api_client._gdt_session, "get", boom)
+    monkeypatch.setattr(api_client, "sco_captcha", lambda: dict(SCO_CAPTCHA))
     monkeypatch.setattr(api_client.time, "sleep", lambda s: None)
     with pytest.raises(api_client.GDTError) as ei:
         api_client.export_invoice_list("tok", "ban", "2026-09-21", "2026-10-20")

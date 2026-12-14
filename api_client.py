@@ -238,7 +238,8 @@ def _is_wrong_captcha(r) -> bool:
 
 def sco_captcha(max_retries: int = 4, delay: float = 1.0) -> dict:
     """
-    Captcha cho sco-query (HĐ máy tính tiền) → {ckey, cvalue} gửi kèm làm query param.
+    Captcha cho request danh sách / xuất Excel (sco-query từ 10/2026, cả /query/ từ 11/12/2026 — xem
+    `_list_needs_captcha`) → {ckey, cvalue} gửi kèm làm query param.
     Từ 10/2026 cổng GDT bật popup captcha cho MỌI request sco-query (tìm, sang trang, xuất Excel —
     `withCaptcha` trong JS cổng); thiếu thì GDT trả 500 "Required request parameter 'ckey' ... is not
     present". Cùng captcha SVG với đăng nhập → model g_600x120. export-xml thì không cần.
@@ -251,7 +252,17 @@ def sco_captcha(max_retries: int = 4, delay: float = 1.0) -> dict:
             if text:
                 return {"ckey": cap["ckey"], "cvalue": text}
         time.sleep(delay)
-    raise GDTError(f"Không giải được captcha GDT cho sco-query sau {max_retries} lần", kind="server")
+    raise GDTError(f"Không giải được captcha GDT cho danh sách HĐ sau {max_retries} lần", kind="server")
+
+
+def _list_needs_captcha(ep: str) -> bool:
+    """Request danh sách / xuất Excel phải kèm captcha (`ckey` + `cvalue`).
+
+    sco-query (MTT) từ 10/2026; từ ~02:00 11/12/2026 GDT bắt cả `/query/` (HĐ có mã / không mã, bán + mua):
+    thiếu → 500 "Required request parameter 'ckey' for method parameter type String is not present" (11–14/12 mọi
+    công ty lỗi 4 loại ban/ban-khma/mua/mua-khma, mốc đồng bộ đứng ở 11/12). export-xml / detail KHÔNG cần.
+    """
+    return ep.startswith("/sco-query") or ep.startswith("/query/")
 
 
 # ---------------------------------------------------------------------------
@@ -344,7 +355,7 @@ def _fetch_single_type(token: str, invoice_type: str,
     all_rows: list = []
     state = ""
     retry_wait = 5
-    sco = ep.startswith("/sco-query")
+    sco = _list_needs_captcha(ep)
 
     while True:
         params = {"sort": "tdlap:desc", "size": size,
@@ -548,7 +559,7 @@ def export_invoice_list(token: str, sub_type: str, from_date: str, to_date: str,
     params = {"sort": "tdlap:desc", "search": _build_search(from_date, to_date, extra)}
     if sub_type.startswith("mua"):
         params["type"] = "purchase"
-    sco = ep.startswith("/sco-query")
+    sco = _list_needs_captcha(ep)
     captcha_left, attempt = 4, 0
     while True:
         try:

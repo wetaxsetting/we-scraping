@@ -762,12 +762,28 @@ def test_sco_list_sends_fresh_captcha_and_retries_wrong_one(monkeypatch, sco_cap
     assert sent[0]["ckey"] == "k0" and sent[1]["ckey"] == "k1" and sent[1]["cvalue"] == "ABCDE"
 
 
-def test_non_sco_list_needs_no_captcha(monkeypatch, sco_caps):
+def test_query_list_also_sends_captcha_since_11_12(monkeypatch, sco_caps):
+    """Từ 11/12/2026 GDT bắt captcha cả /query/ (HĐ có mã / không mã), không chỉ sco-query."""
     sent = []
     monkeypatch.setattr(api_client, "_do_get",
                         lambda token, ep, params, timeout=60: sent.append(params) or _JsonResp({"datas": []}))
     api_client.fetch_invoices_subtype("t", "mua", "2026-09-01", "2026-09-30")
-    assert sco_caps == [] and "ckey" not in sent[0]
+    assert sent[0]["ckey"] == "k0" and sent[0]["cvalue"] == "ABCDE"
+
+
+@pytest.mark.parametrize("sub_type", ["ban", "ban-khma", "mua", "mua-khma"])
+def test_query_export_retries_when_gdt_asks_for_ckey(monkeypatch, sco_caps, sub_type):
+    """Đúng lỗi đo 14/12: 500 "Required request parameter 'ckey'" → gửi captcha, sai thì xin ảnh mới."""
+    sent = []
+
+    def fake_once(token, ep, params, timeout):
+        sent.append(params)
+        if len(sent) == 1:
+            raise api_client.GDTError("GDT từ chối captcha (401): Mã captcha không đúng.", kind="other")
+        return b"PK\x03\x04"
+    monkeypatch.setattr(api_client, "_export_once", fake_once)
+    assert api_client.export_invoice_list("t", sub_type, "2026-12-01", "2026-12-14") == b"PK\x03\x04"
+    assert [p["ckey"] for p in sent] == ["k0", "k1"]
 
 
 def test_sco_export_retries_when_gdt_asks_for_ckey(monkeypatch, sco_caps):
