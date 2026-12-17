@@ -66,8 +66,10 @@ from __future__ import annotations
 import base64
 import binascii
 import html
+import io
 import os
 import re
+import time
 import unicodedata
 from decimal import Decimal
 from pathlib import Path
@@ -77,9 +79,16 @@ from . import register
 from .base import PdfAdapter, PdfFetchError
 from .common import (ROOT, check_pdf_is_invoice, is_pdf, link_params, new_session, request,
                      solve_captcha)
+from .ocr_ddddocr import ocr_text
 
 CAPTCHA_GROUP = "g_80x30"
 CAPTCHA_TRIES = 3
+# Cổng -tt78 đổi captcha từ 02/12/2026: 130x30, 6 ký tự chữ HOA + số (server không phân biệt
+# hoa/thường — gửi chữ thường vẫn nhận). g_80x30 chỉ có charset 0-9 nên không đọc được nữa
+# → dùng ddddocr cho riêng ảnh cỡ này; ảnh 80x30 (Petrolimex…) vẫn đi g_80x30 như cũ.
+TT78_CAPTCHA_SIZE = (130, 30)
+TT78_CAPTCHA_LEN = 6
+TT78_CAPTCHA_DELAY = 2.0        # nghỉ giữa 2 lần thử captcha: cổng trả 429 nếu gửi liền ~10 request
 
 # Cổng dạng SearchInvoicebycode (white-label VNPT cho khách hàng lớn)
 PORTALS = {
@@ -248,6 +257,25 @@ def _read_captcha(img: bytes) -> str:
     if not (len(answer) == 4 and answer.isdigit()):
         raise _WrongCaptcha(f"model đọc {answer!r}, captcha VNPT là 4 chữ số")
     return answer
+
+
+def _captcha_size(img: bytes):
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(img)) as im:
+            return im.size
+    except Exception:  # noqa: BLE001  ảnh giả trong test / ảnh hỏng → đi đường cũ
+        return None
+
+
+def _read_tt78_captcha(img: bytes) -> str:
+    """Captcha cổng -tt78: ảnh 130x30 (6 ký tự chữ HOA + số) đọc bằng ddddocr; ảnh khác → g_80x30."""
+    if _captcha_size(img) != TT78_CAPTCHA_SIZE:
+        return _read_captcha(img)
+    text = re.sub(r"[^A-Za-z0-9]", "", ocr_text(img)).upper()
+    if len(text) != TT78_CAPTCHA_LEN:
+        raise _WrongCaptcha(f"ddddocr đọc {text!r}, captcha -tt78 là {TT78_CAPTCHA_LEN} ký tự chữ+số")
+    return text
 
 
 class VnptAdapter(PdfAdapter):
@@ -467,6 +495,7 @@ class VnptAdapter(PdfAdapter):
                 except _WrongCaptcha:
                     if attempt == CAPTCHA_TRIES:
                         raise PdfFetchError(f"VNPT từ chối captcha {CAPTCHA_TRIES} lần", "captcha")
+                    time.sleep(TT78_CAPTCHA_DELAY)
             if len(self._codes) >= _CODE_CACHE_MAX:
                 self._codes.clear()
             self._codes[key] = code
@@ -479,7 +508,7 @@ class VnptAdapter(PdfAdapter):
         if not m:
             raise PdfFetchError(f"Không thấy form tra cứu theo Fkey trên {base}", "server")
         img = request(s, "GET", f"{base}/Captcha/Show", headers={"Referer": f"{base}/"})
-        answer = _read_captcha(img.content)
+        answer = _read_tt78_captcha(img.content)
         try:
             r = request(s, "POST", f"{base}/HomeNoLogin/SearchByFkey",
                         data={"__RequestVerificationToken": m.group(1), "isHomepage": "true",

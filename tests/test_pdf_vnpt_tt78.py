@@ -90,6 +90,74 @@ def captcha_ok(monkeypatch):
     monkeypatch.setattr(vnpt, "solve_captcha", lambda img, group, min_conf: "1234")
 
 
+@pytest.fixture(autouse=True)
+def _no_sleep(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(vnpt.time, "sleep", lambda s: sleeps.append(s))
+    return sleeps
+
+
+def _png(w: int, h: int) -> bytes:
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGBA", (w, h), (240, 240, 240, 255)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _routes_cap(cap_img: bytes, search):
+    return [("GET", "/Captcha/Show", _Resp(content=cap_img)),
+            ("POST", "/HomeNoLogin/SearchByFkey", search),
+            ("GET", "/HomeNoLogin/downloadPDF", _Resp(content=_pdf_with("So 7654321"))),
+            ("GET", "tt78.vnpt-invoice.com.vn/", _Resp(text=_HOME))]
+
+
+# --- Captcha 130x30 (cổng -tt78 đổi từ 02/12/2026) -----------------------------
+
+def test_tt78_130x30_uses_ddddocr_uppercased(monkeypatch):
+    calls = []
+    _router(monkeypatch, _routes_cap(_png(130, 30), _found()), calls)
+    monkeypatch.setattr(vnpt, "ocr_text", lambda img: "p6cukv")
+    monkeypatch.setattr(vnpt, "solve_captcha", lambda *a, **kw: pytest.fail("không dùng g_80x30"))
+    assert vnpt.VnptAdapter().fetch_pdf(INV).startswith(b"%PDF")
+    search = next(kw for m, u, kw in calls if u.endswith("/HomeNoLogin/SearchByFkey"))
+    assert search["data"]["captch"] == "P6CUKV"
+
+
+def test_tt78_130x30_wrong_length_is_retried_without_posting(monkeypatch):
+    calls, sleeps = [], []
+    _router(monkeypatch, _routes_cap(_png(130, 30), _found()), calls)
+    monkeypatch.setattr(vnpt, "ocr_text", lambda img: "abc12")           # sót ký tự → 5 ký tự
+    monkeypatch.setattr(vnpt.time, "sleep", lambda s: sleeps.append(s))
+    with pytest.raises(PdfFetchError) as ei:
+        vnpt.VnptAdapter().fetch_pdf(INV)
+    assert ei.value.kind == "captcha"
+    assert sum(u.endswith("/Captcha/Show") for m, u, kw in calls) == vnpt.CAPTCHA_TRIES
+    assert not any(u.endswith("/SearchByFkey") for m, u, kw in calls)
+    assert sleeps == [vnpt.TT78_CAPTCHA_DELAY] * (vnpt.CAPTCHA_TRIES - 1)
+
+
+def test_tt78_130x30_retries_wrong_answer_then_ok(monkeypatch):
+    pages = iter([_error("Mã xác thực không chính xác"), _found()])
+    _router(monkeypatch, _routes_cap(_png(130, 30), lambda url, kw: next(pages)), [])
+    monkeypatch.setattr(vnpt, "ocr_text", lambda img: "9qtt28")
+    assert vnpt.VnptAdapter().fetch_pdf(INV).startswith(b"%PDF")
+
+
+def test_tt78_80x30_still_uses_group_80x30(monkeypatch):
+    calls = []
+    _router(monkeypatch, _routes_cap(_png(80, 30), _found()), calls)
+    seen = []
+
+    def solve(img, group, min_conf):
+        seen.append((group, min_conf))
+        return "1234"
+    monkeypatch.setattr(vnpt, "solve_captcha", solve)
+    monkeypatch.setattr(vnpt, "ocr_text", lambda img: pytest.fail("không gọi ddddocr cho ảnh 80x30"))
+    assert vnpt.VnptAdapter().fetch_pdf(INV).startswith(b"%PDF")
+    assert seen == [("g_80x30", 0.9)]
+
+
 # --- Định tuyến ---------------------------------------------------------------
 
 def test_portal_for_seller_and_tt78_lookup_url():
