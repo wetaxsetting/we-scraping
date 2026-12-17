@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -159,25 +160,47 @@ async def get_token(page, site_key: str) -> str:
     return token
 
 
-async def fetch_pdf(context, page, site_key: str, job: Job, timeout: float) -> bytes:
-    """Thử tối đa 2 lần: token v3 sống ngắn, đôi khi server từ chối token cũ."""
+async def fetch_pdf(page, site_key: str, job: Job, timeout: float) -> bytes:
+    """Thử tối đa 2 lần: token v3 sống ngắn, đôi khi server từ chối token cũ.
+
+    Gọi bằng fetch() trong trang, KHÔNG dùng context.request: cổng chặn 403 (nginx) mọi request thiếu
+    `Sec-Fetch-Mode: cors`, mà trình duyệt coi Sec-Fetch-* là header cấm nên context.request không đặt
+    được; fetch trong trang tự có header của trình duyệt.
+    """
     params = {"masothue": job.nbmst, "sobaomat": job.code, "type": "PDF", "inchuyendoi": "false"}
-    headers = {"Accept": "application/json, text/plain, */*", "Referer": PAGE}
     last = ""
     for attempt in range(2):
-        headers["X-Recaptcha-Token"] = await get_token(page, site_key)
-        r = await context.request.get(API, params=params, headers=headers, timeout=timeout * 1000)
-        body = await r.body()
-        if r.status == 200 and body.startswith(b"%PDF"):
+        token = await get_token(page, site_key)
+        res = await page.evaluate(
+            """async ({params, token, timeoutMs}) => {
+                const u = new URL('/api/Search/SearchInvoiceCaptcha', location.origin);
+                for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
+                const ctl = new AbortController();
+                const timer = setTimeout(() => ctl.abort(), timeoutMs);
+                try {
+                    const r = await fetch(u, {
+                        headers: {'Accept': 'application/json, text/plain, */*',
+                                  'X-Recaptcha-Token': token},
+                        credentials: 'include', signal: ctl.signal});
+                    const buf = new Uint8Array(await r.arrayBuffer());
+                    let bin = '';
+                    for (let i = 0; i < buf.length; i += 0x8000)
+                        bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+                    return {status: r.status, b64: btoa(bin)};
+                } finally { clearTimeout(timer); }
+            }""",
+            {"params": params, "token": token, "timeoutMs": int(timeout * 1000)})
+        body = base64.b64decode(res["b64"])
+        if res["status"] == 200 and body.startswith(b"%PDF"):
             return body
         try:
             js = json.loads(body.decode("utf-8", "ignore"))
             msg = str((js or {}).get("message") or js or "")
         except ValueError:
             msg = body[:200].decode("utf-8", "ignore")
-        last = f"HTTP {r.status}: {msg}"
-        if "recaptcha" in msg.lower() and attempt == 0:
-            await asyncio.sleep(1.0)
+        last = f"HTTP {res['status']}: {msg}"
+        if ("recaptcha" in msg.lower() or res["status"] == 429) and attempt == 0:
+            await asyncio.sleep(2.0 if res["status"] == 429 else 1.0)
             continue
         break
     raise RuntimeError(last)
@@ -229,7 +252,7 @@ async def run_browser(args, jobs: list[Job], drop: Path) -> tuple[int, int, list
                     log.info("[%d/%d] bỏ qua %s (đã có PDF)", i, total, file_name(job))
                     continue
                 try:
-                    pdf = await fetch_pdf(context, page, site_key, job, args.timeout)
+                    pdf = await fetch_pdf(page, site_key, job, args.timeout)
                     common.check_pdf_is_invoice(pdf, job.inv)      # chặn PDF của HĐ khác
                 except Exception as e:  # noqa: BLE001  1 HĐ lỗi không dừng cả mẻ
                     failed += 1

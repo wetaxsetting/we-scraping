@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -54,6 +55,8 @@ import requests
 from . import register
 from .base import PdfAdapter, PdfFetchError
 from .common import ROOT, TIMEOUT, check_pdf_is_invoice, is_pdf, new_session
+
+log = logging.getLogger(__name__)
 
 BASE = "https://tracuuhoadon.minvoice.com.vn"
 API = f"{BASE}/api/Search/SearchInvoice"
@@ -201,6 +204,16 @@ class MinvoiceAdapter(PdfAdapter):
     def pending_input_signature(self) -> tuple:
         d = drop_dir()
         return tuple(sorted(p.name for p in d.glob("*.pdf"))) if d.is_dir() else ()
+
+    def cleanup(self, invoice: dict) -> None:
+        """PDF đã nằm trong `output/pdf` và DB → xóa bản trong hộp chờ (job gọi sau khi commit)."""
+        local = local_pdf(invoice)
+        if local is None:
+            return
+        try:
+            local.unlink()
+        except OSError as e:                              # file đang bị giữ → thôi, dọn sau
+            log.warning("Không xóa được %s: %s", local, e)
 
     def invoice_from_link(self, url: str, code, mail_text: str):
         """Link trang chủ + "MST người bán" + "Số bảo mật" trong mail (không mở link). Thiếu 1 trong 2 → None."""
@@ -411,7 +424,10 @@ class MinvoiceAdapter(PdfAdapter):
         try:
             r = s.request("GET", API, params=params, timeout=TIMEOUT,
                           headers={"Accept": "application/json, text/plain, */*",
-                                   "Referer": f"{BASE}/tra-cuu-hoa-don"})
+                                   "Referer": f"{BASE}/tra-cuu-hoa-don", "Origin": BASE,
+                                   # nginx cổng trả 403 (HTML, không phải JSON) nếu thiếu header này
+                                   "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors",
+                                   "Sec-Fetch-Site": "same-origin"})
         except requests.Timeout as e:
             raise PdfFetchError(f"Timeout {API}: {e}", "network") from e
         except requests.RequestException as e:
